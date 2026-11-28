@@ -1,6 +1,6 @@
 
 # -*- coding: utf-8 -*-
-# DAMOUN MATRIX — Manual Daily Multi-Market Radar
+# DAMOUN MATRIX — Daily Multi-Market Radar
 # API-Football Free Plan
 # ZERO FABRICATION POLICY
 
@@ -20,29 +20,49 @@ TG_CHAT = os.environ["TG_CHAT"]
 API_KEY = os.environ["API_FOOTBALL_KEY"]
 
 API = "https://v3.football.api-sports.io"
-TELEGRAM_API = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+TELEGRAM_API = (
+    f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+)
 
 HDRS = {"x-apisports-key": API_KEY}
 
 UTC = dt.timezone.utc
 NOW = dt.datetime.now(UTC)
 
-# All unstarted matches on activation day
-MAX_PREDICTIONS = 15
+MAX_PREDICTIONS = 50
+MAX_API_CALLS_PER_RUN = 51
 
-# One fixtures request + 15 prediction requests
-MAX_API_CALLS_PER_RUN = 16
-
-# Double Chance display threshold
+MIN_DATA_COMPLETENESS = 95
 DOUBLE_CHANCE_MIN = 55
 
-# Market verification
-MARKET_WINDOW_HOURS = 12
-MARKET_SOURCE = "OddsPortal"
-
-# API protection
 API_DELAY_SECONDS = 6.5
 MAX_429_RETRIES = 1
+
+# League priority: 1 = highest, 2 = secondary
+TOP_LEAGUES = {
+    "Premier League": 1,
+    "La Liga": 1,
+    "Serie A": 1,
+    "Bundesliga": 1,
+    "Ligue 1": 1,
+    "Eredivisie": 1,
+    "Primeira Liga": 1,
+    "Champions League": 1,
+    "UEFA Champions League": 1,
+    "Europa League": 1,
+    "UEFA Europa League": 1,
+    "Conference League": 1,
+    "UEFA Conference League": 1,
+
+    "Saudi Pro League": 2,
+    "Brasileirão Série A": 2,
+    "Major League Soccer": 2,
+    "MLS": 2,
+    "Jupiler Pro League": 2,
+    "Süper Lig": 2,
+    "Scottish Premiership": 2,
+    "Championship": 2,
+}
 
 
 # =====================================================
@@ -262,7 +282,7 @@ def safe_form(prediction, side):
             .get("form", "")
         )
 
-        return str(value or "").upper()
+        return str(value or "").upper().replace(" ", "")
 
     except (AttributeError, TypeError):
         return ""
@@ -289,6 +309,9 @@ def clean_text(value):
     if not value:
         return None
 
+    if value.lower() in ("null", "none", "n/a"):
+        return None
+
     return value
 
 
@@ -307,13 +330,8 @@ def analyse_winner(
 
     winner = prediction_data.get("winner") or {}
 
-    winner_name = clean_text(
-        winner.get("name")
-    )
-
-    winner_comment = clean_text(
-        winner.get("comment")
-    )
+    winner_name = clean_text(winner.get("name"))
+    winner_comment = clean_text(winner.get("comment"))
 
     available = [
         ("1", p_home, home),
@@ -400,7 +418,7 @@ def interpret_goal_line(value):
 
 def analyse_goals(prediction_data):
 
-    under_over = interpret_goal_line(
+    under_over = clean_text(
         prediction_data.get("under_over")
     )
 
@@ -433,33 +451,20 @@ def evaluate_form(
 
     if selection == "1X":
 
-        count = form_count(
-            home_form,
-            "WD"
-        )
+        count = form_count(home_form, "WD")
 
         return count is not None and count >= 3
 
     if selection == "X2":
 
-        count = form_count(
-            away_form,
-            "WD"
-        )
+        count = form_count(away_form, "WD")
 
         return count is not None and count >= 3
 
     if selection == "12":
 
-        home_wins = form_count(
-            home_form,
-            "W"
-        )
-
-        away_wins = form_count(
-            away_form,
-            "W"
-        )
+        home_wins = form_count(home_form, "W")
+        away_wins = form_count(away_form, "W")
 
         return (
             home_wins is not None
@@ -474,7 +479,60 @@ def evaluate_form(
 
 
 # =====================================================
-# 10. FULL MATCH ANALYSIS
+# 10. DATA COMPLETENESS
+# =====================================================
+
+def calculate_data_completeness(prediction):
+
+    prediction_data = prediction.get("predictions", {}) or {}
+    percentages = prediction_data.get("percent", {}) or {}
+    goals = prediction_data.get("goals", {}) or {}
+
+    home_form = safe_form(prediction, "home")
+    away_form = safe_form(prediction, "away")
+
+    checks = []
+
+    # Three match probabilities
+    checks.extend([
+        pct(percentages.get("home")) is not None,
+        pct(percentages.get("draw")) is not None,
+        pct(percentages.get("away")) is not None,
+    ])
+
+    # Three goal fields
+    checks.extend([
+        clean_text(prediction_data.get("under_over")) is not None,
+        clean_text(goals.get("home")) is not None,
+        clean_text(goals.get("away")) is not None,
+    ])
+
+    # Ten recent form results
+    checks.extend([
+        len(home_form) >= 5,
+        len(away_form) >= 5,
+    ])
+
+    checks.extend([
+        c in "WDL" for c in home_form[:5]
+    ] if len(home_form) >= 5 else [False] * 5)
+
+    checks.extend([
+        c in "WDL" for c in away_form[:5]
+    ] if len(away_form) >= 5 else [False] * 5)
+
+    total = len(checks)
+    available = sum(checks)
+
+    completeness = round(
+        (available / total) * 100, 1
+    ) if total else 0
+
+    return completeness
+
+
+# =====================================================
+# 11. FULL MATCH ANALYSIS
 # =====================================================
 
 def analyse_fixture(fixture, minutes):
@@ -489,7 +547,6 @@ def analyse_fixture(fixture, minutes):
     ko = kickoff(fixture).strftime("%H:%M")
 
     item = {
-
         "fixture_id": fixture_id,
         "home": home,
         "away": away,
@@ -512,8 +569,8 @@ def analyse_fixture(fixture, minutes):
 
         "form_ok": False,
 
-        "market_state": "INSUFFICIENT",
-        "verdict": "PASS",
+        "data_completeness": 0,
+        "qualified": False,
     }
 
     prediction_result = api(
@@ -527,11 +584,11 @@ def analyse_fixture(fixture, minutes):
     prediction = prediction_result[0]
 
     prediction_data = (
-        prediction.get("predictions", {})
+        prediction.get("predictions", {}) or {}
     )
 
     percentages = (
-        prediction_data.get("percent", {})
+        prediction_data.get("percent", {}) or {}
     )
 
     p_home = pct(percentages.get("home"))
@@ -543,18 +600,15 @@ def analyse_fixture(fixture, minutes):
     item["p_away"] = p_away
 
     item["home_form"] = safe_form(
-        prediction,
-        "home"
+        prediction, "home"
     )
 
     item["away_form"] = safe_form(
-        prediction,
-        "away"
+        prediction, "away"
     )
 
     item["prediction_available"] = True
 
-    # Match winner
     item["winner"] = analyse_winner(
         prediction_data,
         home,
@@ -564,19 +618,16 @@ def analyse_fixture(fixture, minutes):
         p_away
     )
 
-    # Double Chance
     item["double_chance"] = calculate_double_chance(
         p_home,
         p_draw,
         p_away
     )
 
-    # Goals
     item["goals"] = analyse_goals(
         prediction_data
     )
 
-    # Form support for best Double Chance
     if item["double_chance"]:
 
         best_dc = max(
@@ -590,17 +641,19 @@ def analyse_fixture(fixture, minutes):
             item["away_form"]
         )
 
-    # No verified historical OddsPortal data
-    item["market_state"] = "INSUFFICIENT"
+    item["data_completeness"] = (
+        calculate_data_completeness(prediction)
+    )
 
-    # Strict final decision
-    item["verdict"] = "PASS"
+    item["qualified"] = (
+        item["data_completeness"] >= MIN_DATA_COMPLETENESS
+    )
 
     return item
 
 
 # =====================================================
-# 11. FORMAT MATCH REPORT
+# 12. FORMAT MATCH REPORT
 # =====================================================
 
 def format_match(item):
@@ -608,34 +661,22 @@ def format_match(item):
     esc = html.escape
 
     lines = [
-
-        f"⚽ <b>{esc(item['home'])} × "
-        f"{esc(item['away'])}</b>",
-
+        f"⚽ <b>{esc(item['home'])} × {esc(item['away'])}</b>",
         f"🏆 {esc(item['league'])}",
-
-        f"🕒 {item['ko']} GMT "
-        f"(بعد {item['minutes']} دقيقة)",
+        f"🕒 {item['ko']} GMT (بعد {item['minutes']} دقيقة)",
     ]
 
     if not item["prediction_available"]:
 
-        lines.append(
-            "❌ النموذج: لا توجد بيانات توقعات"
-        )
-
-        lines.append(
-            "لا يتم اختلاق أي نسب أو توقعات."
-        )
+        lines.extend([
+            "",
+            "❌ النموذج: لا توجد بيانات توقعات.",
+            "لا يتم اختلاق أي نسب أو توقعات.",
+        ])
 
     else:
 
-        # -----------------------------
-        # A. Match winner probabilities
-        # -----------------------------
-
         def show_pct(value):
-
             return (
                 f"{value}%"
                 if value is not None
@@ -643,44 +684,33 @@ def format_match(item):
             )
 
         lines.extend([
-
             "",
             "🏆 <b>1. نتيجة المباراة</b>",
-
             f"فوز صاحب الأرض: {show_pct(item['p_home'])}",
-
             f"التعادل: {show_pct(item['p_draw'])}",
-
             f"فوز الضيف: {show_pct(item['p_away'])}",
         ])
 
         winner = item["winner"] or {}
 
         if winner.get("winner_name"):
-
             lines.append(
                 "توقع الفائز من النموذج: "
                 f"<b>{esc(winner['winner_name'])}</b>"
             )
 
         if winner.get("winner_comment"):
-
             lines.append(
                 "تعليق النموذج: "
                 f"{esc(winner['winner_comment'])}"
             )
 
         if winner.get("selection"):
-
             lines.append(
                 "أعلى احتمال منفرد: "
                 f"{winner['selection']} "
                 f"({winner['probability']}%)"
             )
-
-        # -----------------------------
-        # B. Double Chance
-        # -----------------------------
 
         lines.extend([
             "",
@@ -694,7 +724,7 @@ def format_match(item):
                 status = (
                     "✅"
                     if probability >= DOUBLE_CHANCE_MIN
-                    else "❌"
+                    else "⚠️"
                 )
 
                 lines.append(
@@ -702,14 +732,9 @@ def format_match(item):
                 )
 
         else:
-
             lines.append(
                 "بيانات Double Chance غير مكتملة."
             )
-
-        # -----------------------------
-        # C. Goals
-        # -----------------------------
 
         goals = item["goals"] or {}
 
@@ -719,91 +744,62 @@ def format_match(item):
         ])
 
         if goals.get("total_goals"):
-
             lines.append(
-                "توقع إجمالي الأهداف: "
-                f"<b>{esc(goals['total_goals'])}</b>"
+                "خط إجمالي الأهداف من النموذج: "
+                f"{esc(goals['total_goals'])}"
             )
-
         else:
-
             lines.append(
-                "إجمالي الأهداف: غير متوفر"
+                "خط إجمالي الأهداف: غير متوفر"
             )
 
         if goals.get("home_goals"):
-
             lines.append(
                 "أهداف صاحب الأرض: "
                 f"{esc(goals['home_goals'])}"
             )
 
         if goals.get("away_goals"):
-
             lines.append(
                 "أهداف الضيف: "
                 f"{esc(goals['away_goals'])}"
             )
 
         if not any(goals.values()):
-
             lines.append(
-                "لا توجد توقعات أهداف صالحة من النموذج."
+                "لا توجد توقعات أهداف صالحة."
             )
 
-        # -----------------------------
-        # D. Form
-        # -----------------------------
-
         lines.extend([
-
             "",
             "📈 <b>4. الفورمة</b>",
-
             f"{esc(item['home'])}: "
             f"{esc(item['home_form'] or 'غير متوفرة')}",
-
             f"{esc(item['away'])}: "
             f"{esc(item['away_form'] or 'غير متوفرة')}",
-
-            "دعم الفورمة لـ Double Chance: "
+            "دعم الفورمة لأفضل Double Chance: "
             f"{'✅' if item['form_ok'] else '⚠️'}",
         ])
 
-    # -----------------------------
-    # E. Market and news
-    # -----------------------------
-
     lines.extend([
-
         "",
-        "📉 <b>5. حركة السوق</b>",
-
-        "آخر 12 ساعة: غير متحققة",
-
-        "المصدر المستهدف: OddsPortal المجاني",
-
-        "لا توجد بيانات تاريخية موثوقة متاحة آلياً.",
-
+        "📊 <b>اكتمال الإحصائيات</b>",
+        f"نسبة توفر البيانات: {item['data_completeness']}%",
+        (
+            "✅ مستوفية لشرط MATRIX"
+            if item["qualified"]
+            else "❌ غير مستوفية لشرط 95%"
+        ),
         "",
-        "📰 <b>6. أخبار الغيابات</b>",
-
-        "لا توجد بيانات موثوقة متاحة في هذا الفحص.",
-
-        "",
-        "📋 التشكيلات الرسمية: غير مستخدمة",
-
-        "",
-        "<b>⛔ القرار النهائي: PASS</b>",
-
-        "السبب: شرط السوق التاريخي لم يتم التحقق منه.",
+        "📰 أخبار الغيابات: غير متوفرة في هذا الفحص.",
+        "📋 التشكيلات الرسمية: غير مستخدمة.",
     ])
 
     return "\n".join(lines)
 
 
 # =====================================================
-# 12. MAIN RADAR
+# 13. MAIN RADAR
 # =====================================================
 
 def main():
@@ -813,17 +809,14 @@ def main():
 
     day = NOW.strftime("%Y-%m-%d")
 
-    # Activation day only
-    fixtures = []
-
-    # Get all today's fixtures
-    result = api(
+    # Fetch all fixtures for activation day
+    fixtures = api(
         "/fixtures",
         date=day,
         timezone="UTC"
     )
 
-    if result is None:
+    if fixtures is None:
 
         tg_send_blocks([
             "🛰️ <b>DAMOUN MATRIX RADAR</b>",
@@ -836,9 +829,7 @@ def main():
 
         return
 
-    fixtures.extend(result)
-
-    # All matches scheduled today and not started
+    # Find all unstarted matches today
     unplayed = []
 
     for fixture in fixtures:
@@ -846,7 +837,6 @@ def main():
         try:
 
             match_time = kickoff(fixture)
-
             status = fixture["fixture"]["status"]["short"]
 
             if (
@@ -859,16 +849,22 @@ def main():
                     (match_time - NOW).total_seconds() / 60
                 )
 
-                unplayed.append(
-                    (fixture, minutes)
-                )
+                league_name = fixture["league"]["name"]
+
+                if league_name in TOP_LEAGUES:
+
+                    priority = TOP_LEAGUES[league_name]
+
+                    unplayed.append(
+                        (fixture, minutes, priority)
+                    )
 
         except (KeyError, TypeError, ValueError):
             continue
 
-    # Sort by kickoff time
+    # Strong leagues first, then nearest kickoff
     unplayed.sort(
-        key=lambda entry: entry[1]
+        key=lambda entry: (entry[2], entry[1])
     )
 
     # API budget
@@ -884,60 +880,40 @@ def main():
 
     selected = unplayed[:prediction_limit]
 
-    # Report blocks
     blocks = []
 
     header = [
-
         "🛰️ <b>DAMOUN MATRIX RADAR</b>",
-
         f"📅 {day} | {NOW.strftime('%H:%M')} GMT",
-
         "",
-
         f"📡 المباريات التي جلبها API: {len(fixtures)}",
-
-        f"⚽ المباريات المتبقية اليوم: {len(unplayed)}",
-
+        f"⚽ مباريات اليوم المتبقية في الدوريات المختارة: {len(unplayed)}",
         f"🔍 الحد الأقصى للتحليل: {MAX_PREDICTIONS}",
-
         f"📊 المباريات المختارة للتحليل: {len(selected)}",
-
         "",
-
         "🎯 <b>أسواق التحليل:</b>",
-
         "1. Match Winner (1 / X / 2)",
-
         "2. Double Chance (1X / X2 / 12)",
-
-        "3. Total Goals (Under / Over)",
-
+        "3. Total Goals",
         "4. Home Goals / Away Goals",
-
         "",
-
-        f"عتبة Double Chance: {DOUBLE_CHANCE_MIN}%",
-
+        f"📊 الحد الأدنى لاكتمال البيانات: {MIN_DATA_COMPLETENESS}%",
+        f"🔄 عتبة Double Chance: {DOUBLE_CHANCE_MIN}%",
+        "🏆 الأولوية للدوريات القوية المحددة في MATRIX.",
+        "📉 التحقق التاريخي من السوق: غير مطلوب.",
+        "🚫 لا اختلاق للأرقام أو الاحتمالات أو الأخبار.",
         "",
-
-        f"📉 السوق: مطلوب سجل تاريخي لآخر {MARKET_WINDOW_HOURS} ساعة.",
-
-        "OddsPortal المجاني: لا يوجد ربط آلي موثوق حالياً.",
-
-        "لن يتم اختلاق أسعار أو نسب أو أخبار.",
-
-        "",
-
         "━━━━━━━━━━━━━━━━"
     ]
 
     blocks.append("\n".join(header))
 
-    # Analyse selected matches
     analysed = []
+    qualified_count = 0
+    rejected_count = 0
+    unavailable_count = 0
 
-    for fixture, minutes in selected:
+    for fixture, minutes, priority in selected:
 
         try:
 
@@ -948,9 +924,14 @@ def main():
 
             analysed.append(item)
 
-            blocks.append(
-                format_match(item)
-            )
+            if item["qualified"]:
+                qualified_count += 1
+            elif item["prediction_available"]:
+                rejected_count += 1
+            else:
+                unavailable_count += 1
+
+            blocks.append(format_match(item))
 
         except (KeyError, TypeError, ValueError) as error:
 
@@ -961,90 +942,32 @@ def main():
 
             continue
 
-    # Remaining matches
-    not_analysed = unplayed[len(selected):]
-
-    if not_analysed:
-
-        remaining_lines = [
-
-            "📋 <b>مباريات لم تخضع للتحليل التفصيلي "
-            "بسبب حد API:</b>"
-        ]
-
-        for fixture, minutes in not_analysed:
-
-            try:
-
-                home = html.escape(
-                    fixture["teams"]["home"]["name"]
-                )
-
-                away = html.escape(
-                    fixture["teams"]["away"]["name"]
-                )
-
-                league = html.escape(
-                    fixture["league"]["name"]
-                )
-
-                match_time = kickoff(fixture)
-
-                ko = match_time.strftime("%H:%M")
-
-                remaining_lines.append(
-                    f"⚽ {home} × {away}\n"
-                    f"🏆 {league}\n"
-                    f"🕒 {ko} GMT"
-                )
-
-            except (KeyError, TypeError, ValueError):
-                continue
-
-        blocks.append(
-            "\n".join(remaining_lines)
-        )
-
-    # API usage summary
-    quota_text = (
-        str(_api_quota_daily)
-        if _api_quota_daily is not None
-        else "غير متوفر"
-    )
-
+    # Summary
     summary = [
-
         "━━━━━━━━━━━━━━━━",
-
-        "📊 <b>ملخص تشغيل MATRIX</b>",
-
-        f"طلبات API المستعملة: {_api_calls}",
-
-        f"أخطاء API: {_api_errors}",
-
-        f"الحصة اليومية المتبقية: {quota_text}",
-
-        f"المباريات التي تم تحليلها: {len(analysed)}",
-
+        "📊 <b>ملخص DAMOUN MATRIX</b>",
         "",
-
-        "⛔ القرار النهائي يبقى PASS عند غياب التحقق الموثوق من السوق.",
-
-        "ZERO FABRICATION POLICY"
+        f"🔍 المباريات التي تم تحليلها: {len(analysed)}",
+        f"✅ مستوفية لشرط 95%: {qualified_count}",
+        f"❌ بيانات غير مكتملة: {rejected_count}",
+        f"⚠️ تعذر الحصول على توقعات: {unavailable_count}",
+        "",
+        f"📡 طلبات API المستعملة: {_api_calls}",
+        f"❗ أخطاء API: {_api_errors}",
+        f"📉 الحصة اليومية المتبقية: {_api_quota_daily or 'غير متوفرة'}",
+        "",
+        "الاختيار يعتمد على قوة الدوري واكتمال البيانات.",
+        "عدم استيفاء الشروط يعني الاستبعاد، وليس تعويض البيانات.",
     ]
 
-    blocks.append(
-        "\n".join(summary)
-    )
+    blocks.append("\n".join(summary))
 
-    # Send Telegram report
+    # Send all report blocks
     tg_send_blocks(blocks)
-
-    print("DAMOUN MATRIX completed successfully.")
 
 
 # =====================================================
-# 13. START
+# 14. START
 # =====================================================
 
 if __name__ == "__main__":
