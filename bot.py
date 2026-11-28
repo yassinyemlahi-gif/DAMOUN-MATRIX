@@ -1,3 +1,4 @@
+
 # -*- coding: utf-8 -*-
 # DAMOUN MATRIX — Manual Daily Multi-Market Radar
 # API-Football Free Plan
@@ -8,6 +9,7 @@ import html
 import time
 import datetime as dt
 import requests
+
 
 # =====================================================
 # 1. CONFIGURATION
@@ -41,6 +43,7 @@ MARKET_SOURCE = "OddsPortal"
 # API protection
 API_DELAY_SECONDS = 6.5
 MAX_429_RETRIES = 1
+
 
 # =====================================================
 # 2. GLOBALS
@@ -332,6 +335,7 @@ def analyse_winner(
 
         probability = best[1]
         selection = best[0]
+
     else:
         probability = None
         selection = None
@@ -810,27 +814,29 @@ def main():
     day = NOW.strftime("%Y-%m-%d")
 
     # Activation day only
-    dates_to_scan = [day]
-
     fixtures = []
-    fixtures_failed = False
 
     # Get all today's fixtures
-    for scan_day in dates_to_scan:
+    result = api(
+        "/fixtures",
+        date=day,
+        timezone="UTC"
+    )
 
-        result = api(
-            "/fixtures",
-            date=scan_day,
-            timezone="UTC"
-        )
+    if result is None:
 
-        if result is None:
+        tg_send_blocks([
+            "🛰️ <b>DAMOUN MATRIX RADAR</b>",
+            f"📅 {day}",
+            "",
+            "❌ تعذر جلب مباريات اليوم من API-Football.",
+            "لم يتم إجراء أي تحليل.",
+            "يرجى إعادة المحاولة لاحقاً."
+        ])
 
-            fixtures_failed = True
+        return
 
-        else:
-
-            fixtures.extend(result)
+    fixtures.extend(result)
 
     # All matches scheduled today and not started
     unplayed = []
@@ -841,9 +847,7 @@ def main():
 
             match_time = kickoff(fixture)
 
-            status = (
-                fixture["fixture"]["status"]["short"]
-            )
+            status = fixture["fixture"]["status"]["short"]
 
             if (
                 match_time.date() == NOW.date()
@@ -852,28 +856,22 @@ def main():
             ):
 
                 minutes = int(
-                    (
-                        match_time - NOW
-                    ).total_seconds() / 60
+                    (match_time - NOW).total_seconds() / 60
                 )
 
                 unplayed.append(
                     (fixture, minutes)
                 )
 
-        except (
-            KeyError,
-            TypeError,
-            ValueError
-        ):
-
+        except (KeyError, TypeError, ValueError):
             continue
 
+    # Sort by kickoff time
     unplayed.sort(
         key=lambda entry: entry[1]
     )
 
-    # One fixture request is already used.
+    # API budget
     prediction_budget = max(
         0,
         MAX_API_CALLS_PER_RUN - _api_calls
@@ -886,10 +884,7 @@ def main():
 
     selected = unplayed[:prediction_limit]
 
-    # =================================================
-    # REPORT HEADER
-    # =================================================
-
+    # Report blocks
     blocks = []
 
     header = [
@@ -926,8 +921,7 @@ def main():
 
         "",
 
-        "📉 السوق: مطلوب سجل تاريخي لآخر "
-        f"{MARKET_WINDOW_HOURS} ساعة.",
+        f"📉 السوق: مطلوب سجل تاريخي لآخر {MARKET_WINDOW_HOURS} ساعة.",
 
         "OddsPortal المجاني: لا يوجد ربط آلي موثوق حالياً.",
 
@@ -935,34 +929,39 @@ def main():
 
         "",
 
-        "━━━━━━━━━━━━━━━━",
+        "━━━━━━━━━━━━━━━━"
     ]
 
     blocks.append("\n".join(header))
 
-    # =================================================
-    # ANALYSE SELECTED MATCHES
-    # =================================================
-
+    # Analyse selected matches
     analysed = []
 
     for fixture, minutes in selected:
 
-        item = analyse_fixture(
-            fixture,
-            minutes
-        )
+        try:
 
-        analysed.append(item)
+            item = analyse_fixture(
+                fixture,
+                minutes
+            )
 
-        blocks.append(
-            format_match(item)
-        )
+            analysed.append(item)
 
-    # =================================================
-    # REMAINING MATCHES
-    # =================================================
+            blocks.append(
+                format_match(item)
+            )
 
+        except (KeyError, TypeError, ValueError) as error:
+
+            print(
+                "Match analysis error:",
+                error
+            )
+
+            continue
+
+    # Remaining matches
     not_analysed = unplayed[len(selected):]
 
     if not_analysed:
@@ -989,95 +988,50 @@ def main():
                     fixture["league"]["name"]
                 )
 
-  unplayed = []
+                match_time = kickoff(fixture)
 
-for fixture in fixtures:
-    try:
-        match_time = kickoff(fixture)
-        status = fixture["fixture"]["status"]["short"]
+                ko = match_time.strftime("%H:%M")
 
-        if (
-            match_time.date() == NOW.date()
-            and match_time > NOW
-            and status in ("NS", "TBD")
-        ):
-            minutes = int(
-                (match_time - NOW).total_seconds() / 60
-            )
-            unplayed.append((fixture, minutes))
+                remaining_lines.append(
+                    f"⚽ {home} × {away}\n"
+                    f"🏆 {league}\n"
+                    f"🕒 {ko} GMT"
+                )
 
-    except (KeyError, TypeError, ValueError):
-        continue
-
-        remaining_lines.append(
-            "لم يتم جلب توقعات API لهذه المباريات."
-        )
+            except (KeyError, TypeError, ValueError):
+                continue
 
         blocks.append(
             "\n".join(remaining_lines)
         )
 
-    # =================================================
-    # SUMMARY
-    # =================================================
-
-    prediction_errors = sum(
-        1 for item in analysed
-        if not item["prediction_available"]
+    # API usage summary
+    quota_text = (
+        str(_api_quota_daily)
+        if _api_quota_daily is not None
+        else "غير متوفر"
     )
 
     summary = [
 
         "━━━━━━━━━━━━━━━━",
 
-        "🧾 <b>ملخص التشغيل</b>",
+        "📊 <b>ملخص تشغيل MATRIX</b>",
 
-        f"المباريات المتبقية اليوم: {len(unplayed)}",
+        f"طلبات API المستعملة: {_api_calls}",
 
-        f"المباريات المحللة: {len(analysed)}",
+        f"أخطاء API: {_api_errors}",
 
-        f"المباريات التي لم تتوفر توقعاتها: "
-        f"{prediction_errors}",
+        f"الحصة اليومية المتبقية: {quota_text}",
 
-        f"المباريات غير المحللة تفصيلياً: "
-        f"{len(not_analysed)}",
+        f"المباريات التي تم تحليلها: {len(analysed)}",
 
         "",
 
-        "الأسواق: الفوز + Double Chance + الأهداف",
+        "⛔ القرار النهائي يبقى PASS عند غياب التحقق الموثوق من السوق.",
 
-        "حركة السوق: غير متحققة",
-
-        "الغيابات: لا معلومات موثوقة متاحة",
-
-        "التشكيلات: غير مستخدمة",
-
-        "",
-
-        "🛡️ ZERO FABRICATION POLICY",
-
-        "لا أرقام مختلقة — لا ثقة مصطنعة — "
-        "PASS عند نقص البيانات.",
-
-        "",
-
-        f"API requests: {_api_calls}",
-
-        f"API errors: {_api_errors}",
-
-        f"Daily remaining: "
-        f"{_api_quota_daily or 'غير متاح'}",
-
-        f"Minute remaining: "
-        f"{_api_quota_minute or 'غير متاح'}",
+        "ZERO FABRICATION POLICY"
     ]
-
-    if fixtures_failed:
-
-        summary.append(
-            "⚠️ تعذر جلب بيانات المباريات؛ "
-            "القائمة قد تكون غير مكتملة."
-        )
 
     blocks.append(
         "\n".join(summary)
@@ -1086,6 +1040,12 @@ for fixture in fixtures:
     # Send Telegram report
     tg_send_blocks(blocks)
 
+    print("DAMOUN MATRIX completed successfully.")
+
+
+# =====================================================
+# 13. START
+# =====================================================
 
 if __name__ == "__main__":
     main()
