@@ -989,17 +989,25 @@ def main():
                     fixture["league"]["name"]
                 )
 
-  match_time = kickoff(
-                    fixture
-                ).strftime("%H:%M")
+  unplayed = []
 
-                remaining_lines.append(
-                    f"• {home} × {away} | "
-                    f"{match_time} GMT | {league}"
-                )
+for fixture in fixtures:
+    try:
+        match_time = kickoff(fixture)
+        status = fixture["fixture"]["status"]["short"]
 
-            except (KeyError, TypeError):
-                continue
+        if (
+            match_time.date() == NOW.date()
+            and match_time > NOW
+            and status in ("NS", "TBD")
+        ):
+            minutes = int(
+                (match_time - NOW).total_seconds() / 60
+            )
+            unplayed.append((fixture, minutes))
+
+    except (KeyError, TypeError, ValueError):
+        continue
 
         remaining_lines.append(
             "لم يتم جلب توقعات API لهذه المباريات."
