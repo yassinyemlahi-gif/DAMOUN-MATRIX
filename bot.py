@@ -1,974 +1,718 @@
 
 # -*- coding: utf-8 -*-
-# DAMOUN MATRIX — Daily Multi-Market Radar
-# API-Football Free Plan
-# ZERO FABRICATION POLICY
+"""
+DAMOUN MATRIX RADAR
+- Scans all not-started fixtures scheduled on the UTC day of activation.
+- Maximum 50 prediction requests per run.
+- No kickoff time window.
+- No historical odds / OddsPortal condition.
+- No official lineup requirement.
+- Strict no-fabrication policy.
+"""
 
 import os
-import html
+import sys
 import time
-import datetime as dt
+import html
+import logging
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
 import requests
 
 
-# =====================================================
-# 1. CONFIGURATION
-# =====================================================
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-TG_TOKEN = os.environ["TG_TOKEN"]
-TG_CHAT = os.environ["TG_CHAT"]
-API_KEY = os.environ["API_FOOTBALL_KEY"]
+API_BASE = "https://v3.football.api-sports.io"
 
-API = "https://v3.football.api-sports.io"
-TELEGRAM_API = (
-    f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
-)
+API_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
+TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
+TG_CHAT = os.getenv("TG_CHAT", "").strip()
 
-HDRS = {"x-apisports-key": API_KEY}
-
-UTC = dt.timezone.utc
-NOW = dt.datetime.now(UTC)
-
-MAX_PREDICTIONS = 50
-MAX_API_CALLS_PER_RUN = 51
-
+MAX_ANALYSES = 50
+MAX_PREDICTION_CALLS = 50
 MIN_DATA_COMPLETENESS = 95
-DOUBLE_CHANCE_MIN = 55
 
-API_DELAY_SECONDS = 6.5
-MAX_429_RETRIES = 1
+REQUEST_TIMEOUT = 25
+REQUEST_DELAY = 6.5
 
-# League priority: 1 = highest, 2 = secondary
-TOP_LEAGUES = {
-    "Premier League": 1,
-    "La Liga": 1,
-    "Serie A": 1,
-    "Bundesliga": 1,
-    "Ligue 1": 1,
-    "Eredivisie": 1,
-    "Primeira Liga": 1,
-    "Champions League": 1,
+# UTC calendar day at the moment the workflow starts.
+UTC_TODAY = datetime.now(timezone.utc).date().isoformat()
+
+# Only these competitions are prioritized.
+# Lower-priority or minor regional competitions are excluded.
+LEAGUE_PRIORITY = {
     "UEFA Champions League": 1,
-    "Europa League": 1,
-    "UEFA Europa League": 1,
-    "Conference League": 1,
-    "UEFA Conference League": 1,
-
-    "Saudi Pro League": 2,
-    "Brasileirão Série A": 2,
-    "Major League Soccer": 2,
-    "MLS": 2,
-    "Jupiler Pro League": 2,
-    "Süper Lig": 2,
-    "Scottish Premiership": 2,
-    "Championship": 2,
+    "UEFA Europa League": 2,
+    "UEFA Conference League": 3,
+    "Premier League": 4,
+    "La Liga": 5,
+    "Serie A": 6,
+    "Bundesliga": 7,
+    "Ligue 1": 8,
+    "Eredivisie": 9,
+    "Primeira Liga": 10,
+    "Championship": 11,
+    "Belgian Pro League": 12,
+    "Scottish Premiership": 13,
+    "Super Lig": 14,
+    "Süper Lig": 14,
+    "Saudi Pro League": 15,
+    "Major League Soccer": 16,
+    "MLS": 16,
+    "Brasileirao": 17,
+    "Serie A": 6,
 }
 
+# Additional league-name fragments accepted.
+LEAGUE_FRAGMENTS = (
+    "Premier League",
+    "La Liga",
+    "Serie A",
+    "Bundesliga",
+    "Ligue 1",
+    "Eredivisie",
+    "Primeira Liga",
+    "Champions League",
+    "Europa League",
+    "Conference League",
+    "Championship",
+    "Belgian Pro League",
+    "Scottish Premiership",
+    "Super Lig",
+    "Süper Lig",
+    "Saudi Pro League",
+    "Major League Soccer",
+    "Brasileirao",
+)
 
-# =====================================================
-# 2. GLOBALS
-# =====================================================
+HEADERS = {
+    "x-apisports-key": API_KEY,
+    "Accept": "application/json",
+    "User-Agent": "DAMOUN-MATRIX/Final",
+}
 
-_session = requests.Session()
+session = requests.Session()
+session.headers.update(HEADERS)
 
-_last_api_call = 0.0
-_api_calls = 0
-_api_errors = 0
-
-_api_quota_daily = None
-_api_quota_minute = None
-
-
-# =====================================================
-# 3. TELEGRAM
-# =====================================================
-
-def tg_send_chunk(message):
-
-    response = requests.post(
-        TELEGRAM_API,
-        json={
-            "chat_id": TG_CHAT,
-            "text": message,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-        timeout=30,
-    )
-
-    response.raise_for_status()
-
-
-def tg_send_blocks(blocks):
-
-    current = ""
-
-    for block in blocks:
-
-        candidate = (
-            current + "\n\n" + block
-            if current else block
-        )
-
-        if len(candidate) > 3800 and current:
-            tg_send_chunk(current)
-            current = block
-        else:
-            current = candidate
-
-    if current:
-        tg_send_chunk(current)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+)
 
 
-# =====================================================
-# 4. API PROTECTION
-# =====================================================
+# ============================================================
+# TELEGRAM
+# ============================================================
 
-def wait_for_api_slot():
+def telegram_send(text: str) -> bool:
+    if not TG_TOKEN or not TG_CHAT:
+        logging.error("Telegram credentials are missing.")
+        return False
 
-    global _last_api_call
+    url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
 
-    if _last_api_call:
+    # Telegram message limit is 4096 characters.
+    chunks = []
+    while text:
+        if len(text) <= 3900:
+            chunks.append(text)
+            break
 
-        elapsed = time.monotonic() - _last_api_call
-        remaining = API_DELAY_SECONDS - elapsed
+        split_at = text.rfind("\n", 0, 3900)
+        if split_at < 1000:
+            split_at = 3900
 
-        if remaining > 0:
-            time.sleep(remaining)
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip()
 
-    _last_api_call = time.monotonic()
+    success = True
 
-
-def read_quota_headers(response):
-
-    global _api_quota_daily
-    global _api_quota_minute
-
-    headers = response.headers
-
-    _api_quota_daily = headers.get(
-        "x-ratelimit-requests-remaining",
-        _api_quota_daily
-    )
-
-    _api_quota_minute = headers.get(
-        "X-RateLimit-Remaining",
-        _api_quota_minute
-    )
-
-
-def api(path, **params):
-
-    global _api_calls
-    global _api_errors
-
-    for attempt in range(MAX_429_RETRIES + 1):
-
-        if _api_calls >= MAX_API_CALLS_PER_RUN:
-            print("API budget reached:", path)
-            return None
-
-        wait_for_api_slot()
-        _api_calls += 1
-
+    for chunk in chunks:
         try:
-
-            response = _session.get(
-                API + path,
-                headers=HDRS,
-                params=params,
-                timeout=30
+            response = requests.post(
+                url,
+                json={
+                    "chat_id": TG_CHAT,
+                    "text": chunk,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+                timeout=REQUEST_TIMEOUT,
             )
 
-            read_quota_headers(response)
-
-            if response.status_code == 429:
-
-                _api_errors += 1
-
-                if attempt < MAX_429_RETRIES:
-
-                    retry_after = response.headers.get(
-                        "Retry-After", ""
-                    )
-
-                    try:
-                        wait_seconds = max(
-                            60, int(retry_after)
-                        )
-                    except (TypeError, ValueError):
-                        wait_seconds = 65
-
-                    print(
-                        f"API 429: waiting {wait_seconds}s"
-                    )
-
-                    time.sleep(wait_seconds)
-                    continue
-
-                print("API 429 persisted:", path)
-                return None
-
-            response.raise_for_status()
-
-            payload = response.json()
-
-            if payload.get("errors"):
-
-                _api_errors += 1
-
-                print(
-                    "API errors:",
-                    payload["errors"]
+            if response.status_code != 200:
+                logging.error(
+                    "Telegram error %s: %s",
+                    response.status_code,
+                    response.text[:500],
                 )
+                success = False
 
-                return None
+        except requests.RequestException as exc:
+            logging.error("Telegram connection error: %s", exc)
+            success = False
 
-            return payload.get("response", []) or []
+    return success
 
-        except (
-            requests.RequestException,
-            ValueError
-        ) as error:
 
-            _api_errors += 1
-            print("API error:", path, error)
+# ============================================================
+# API REQUESTS
+# ============================================================
+
+def api_get(endpoint: str, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    url = f"{API_BASE}/{endpoint}"
+
+    try:
+        response = session.get(
+            url,
+            params=params,
+            timeout=REQUEST_TIMEOUT,
+        )
+
+        if response.status_code == 429:
+            logging.error("API rate limit reached.")
             return None
+
+        response.raise_for_status()
+        data = response.json()
+
+        errors = data.get("errors")
+        if errors:
+            logging.error("API error: %s", errors)
+            return None
+
+        return data
+
+    except requests.RequestException as exc:
+        logging.error("API request failed: %s", exc)
+        return None
+
+    except ValueError:
+        logging.error("API returned invalid JSON.")
+        return None
+
+
+def get_today_fixtures() -> Optional[List[Dict[str, Any]]]:
+    logging.info("Fetching fixtures for UTC date %s", UTC_TODAY)
+
+    data = api_get(
+        "fixtures",
+        {
+            "date": UTC_TODAY,
+            "timezone": "UTC",
+        },
+    )
+
+    if data is None:
+        return None
+
+    return data.get("response", [])
+
+
+def get_prediction(fixture_id: int) -> Optional[Dict[str, Any]]:
+    data = api_get(
+        "predictions",
+        {"fixture": fixture_id},
+    )
+
+    if data is None:
+        return None
+
+    response = data.get("response", [])
+
+    if not response:
+        return None
+
+    return response[0]
+
+
+# ============================================================
+# SAFE DATA ACCESS
+# ============================================================
+
+def get_path(data: Any, path: Tuple[str, ...]) -> Any:
+    current = data
+
+    for key in path:
+        if not isinstance(current, dict):
+            return None
+
+        current = current.get(key)
+
+    return current
+
+
+def valid_value(value: Any) -> bool:
+    if value is None:
+        return False
+
+    if isinstance(value, str):
+        return bool(value.strip())
+
+    return True
+
+
+def safe_text(value: Any, default: str = "غير متوفر") -> str:
+    if not valid_value(value):
+        return default
+
+    return html.escape(str(value))
+
+
+def safe_probability(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+
+    try:
+        number = float(str(value).replace("%", "").strip())
+    except (ValueError, TypeError):
+        return None
+
+    if number < 0 or number > 100:
+        return None
+
+    return number
+
+
+def probability_text(value: Any) -> str:
+    number = safe_probability(value)
+
+    if number is None:
+        return "غير متوفر"
+
+    return f"{number:.1f}%"
+
+
+def format_kickoff(fixture: Dict[str, Any]) -> str:
+    date_value = get_path(fixture, ("fixture", "date"))
+
+    if not date_value:
+        return "غير متوفر"
+
+    try:
+        dt = datetime.fromisoformat(date_value.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc).strftime("%H:%M GMT")
+    except (ValueError, AttributeError):
+        return "غير متوفر"
+
+
+# ============================================================
+# FIXTURE FILTERING
+# ============================================================
+
+def is_not_started(fixture: Dict[str, Any]) -> bool:
+    status = get_path(fixture, ("fixture", "status", "short"))
+    return status == "NS"
+
+
+def is_today_utc(fixture: Dict[str, Any]) -> bool:
+    date_value = get_path(fixture, ("fixture", "date"))
+
+    if not date_value:
+        return False
+
+    try:
+        dt = datetime.fromisoformat(date_value.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc).date().isoformat() == UTC_TODAY
+    except (ValueError, AttributeError):
+        return False
+
+
+def league_priority(fixture: Dict[str, Any]) -> Optional[int]:
+    league_name = get_path(fixture, ("league", "name"))
+
+    if not league_name:
+        return None
+
+    if league_name in LEAGUE_PRIORITY:
+        return LEAGUE_PRIORITY[league_name]
+
+    for index, fragment in enumerate(LEAGUE_FRAGMENTS, start=20):
+        if fragment.lower() in league_name.lower():
+            return index
 
     return None
 
 
-# =====================================================
-# 5. DATA HELPERS
-# =====================================================
+def prepare_candidates(
+    fixtures: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
 
-def pct(value):
+    candidates = []
 
-    if value is None:
-        return None
+    for fixture in fixtures:
+        if not is_not_started(fixture):
+            continue
 
-    try:
+        if not is_today_utc(fixture):
+            continue
 
-        number = float(
-            str(value).replace("%", "").strip()
+        priority = league_priority(fixture)
+
+        if priority is None:
+            continue
+
+        fixture_id = get_path(fixture, ("fixture", "id"))
+
+        if not fixture_id:
+            continue
+
+        fixture["_matrix_priority"] = priority
+        candidates.append(fixture)
+
+    candidates.sort(
+        key=lambda item: (
+            item.get("_matrix_priority", 999),
+            get_path(item, ("fixture", "date")) or "",
         )
-
-        if not 0 <= number <= 100:
-            return None
-
-        return round(number, 1)
-
-    except (TypeError, ValueError):
-        return None
-
-
-def kickoff(fixture):
-
-    value = fixture["fixture"]["date"]
-
-    return dt.datetime.fromisoformat(
-        value.replace("Z", "+00:00")
-    ).astimezone(UTC)
-
-
-def safe_form(prediction, side):
-
-    try:
-
-        value = (
-            prediction.get("teams", {})
-            .get(side, {})
-            .get("last_5", {})
-            .get("form", "")
-        )
-
-        return str(value or "").upper().replace(" ", "")
-
-    except (AttributeError, TypeError):
-        return ""
-
-
-def form_count(form, allowed):
-
-    if not form:
-        return None
-
-    return sum(
-        1 for character in form
-        if character in allowed
     )
 
-
-def clean_text(value):
-
-    if value is None:
-        return None
-
-    value = str(value).strip()
-
-    if not value:
-        return None
-
-    if value.lower() in ("null", "none", "n/a"):
-        return None
-
-    return value
+    return candidates
 
 
-# =====================================================
-# 6. MATCH WINNER
-# =====================================================
+# ============================================================
+# DATA COMPLETENESS
+# ============================================================
 
-def analyse_winner(
-    prediction_data,
-    home,
-    away,
-    p_home,
-    p_draw,
-    p_away
-):
+REQUIRED_FIELDS = [
+    ("percent", "home"),
+    ("percent", "draw"),
+    ("percent", "away"),
+    ("under_over",),
+    ("goals", "home"),
+    ("goals", "away"),
+    ("comparison", "form", "home"),
+    ("comparison", "form", "away"),
+]
 
-    winner = prediction_data.get("winner") or {}
 
-    winner_name = clean_text(winner.get("name"))
-    winner_comment = clean_text(winner.get("comment"))
+def calculate_completeness(
+    prediction: Dict[str, Any]
+) -> Tuple[float, List[str]]:
 
-    available = [
-        ("1", p_home, home),
-        ("X", p_draw, "Draw"),
-        ("2", p_away, away),
-    ]
+    available = 0
+    missing = []
 
-    available = [
-        item for item in available
-        if item[1] is not None
-    ]
+    for path in REQUIRED_FIELDS:
+        value = get_path(prediction, path)
 
-    if available:
+        if valid_value(value):
+            available += 1
+        else:
+            missing.append(".".join(path))
 
-        best = max(
-            available,
-            key=lambda item: item[1]
-        )
+    percentage = (available / len(REQUIRED_FIELDS)) * 100
 
-        probability = best[1]
-        selection = best[0]
+    return percentage, missing
 
+
+# ============================================================
+# ANALYSIS
+# ============================================================
+
+def get_match_names(fixture: Dict[str, Any]) -> Tuple[str, str]:
+    home = safe_text(get_path(fixture, ("teams", "home", "name")))
+    away = safe_text(get_path(fixture, ("teams", "away", "name")))
+    return home, away
+
+
+def get_winner_text(
+    prediction: Dict[str, Any],
+    fixture: Dict[str, Any]
+) -> str:
+
+    winner = prediction.get("winner")
+
+    if not isinstance(winner, dict):
+        return "غير متوفر"
+
+    winner_id = winner.get("id")
+    home_id = get_path(fixture, ("teams", "home", "id"))
+    away_id = get_path(fixture, ("teams", "away", "id"))
+
+    if winner_id == home_id:
+        return "فوز صاحب الأرض (1)"
+
+    if winner_id == away_id:
+        return "فوز الضيف (2)"
+
+    if winner.get("name"):
+        return safe_text(winner.get("name"))
+
+    return "غير متوفر"
+
+
+def get_double_chance(
+    prediction: Dict[str, Any],
+    fixture: Dict[str, Any]
+) -> str:
+
+    win_or_draw = prediction.get("win_or_draw")
+
+    if not isinstance(win_or_draw, dict):
+        return "غير متوفر"
+
+    team_id = get_path(win_or_draw, ("team", "id"))
+
+    home_id = get_path(fixture, ("teams", "home", "id"))
+    away_id = get_path(fixture, ("teams", "away", "id"))
+
+    if team_id == home_id:
+        return "1X — فوز صاحب الأرض أو التعادل"
+
+    if team_id == away_id:
+        return "X2 — فوز الضيف أو التعادل"
+
+    return "غير متوفر"
+
+
+def get_goal_prediction(
+    prediction: Dict[str, Any],
+    side: str
+) -> str:
+
+    value = get_path(prediction, ("goals", side))
+
+    if not valid_value(value):
+        return "غير متوفر"
+
+    return safe_text(value)
+
+
+def get_form(
+    prediction: Dict[str, Any],
+    side: str
+) -> str:
+
+    value = get_path(prediction, ("comparison", "form", side))
+
+    if not valid_value(value):
+        return "غير متوفر"
+
+    return safe_text(value)
+
+
+def analyse_prediction(
+    fixture: Dict[str, Any],
+    prediction: Dict[str, Any],
+    completeness: float,
+) -> str:
+
+    home, away = get_match_names(fixture)
+
+    league = safe_text(get_path(fixture, ("league", "name")))
+    country = safe_text(get_path(fixture, ("league", "country")))
+    kickoff = format_kickoff(fixture)
+
+    percent = prediction.get("percent", {})
+    if not isinstance(percent, dict):
+        percent = {}
+
+    winner = get_winner_text(prediction, fixture)
+    double_chance = get_double_chance(prediction, fixture)
+
+    under_over = prediction.get("under_over")
+    if not valid_value(under_over):
+        under_over_text = "غير متوفر"
     else:
-        probability = None
-        selection = None
-
-    return {
-        "winner_name": winner_name,
-        "winner_comment": winner_comment,
-        "selection": selection,
-        "probability": probability,
-    }
-
-
-# =====================================================
-# 7. DOUBLE CHANCE
-# =====================================================
-
-def calculate_double_chance(
-    p_home,
-    p_draw,
-    p_away
-):
-
-    if any(
-        value is None
-        for value in (p_home, p_draw, p_away)
-    ):
-        return []
-
-    return [
-        ("1X", round(p_home + p_draw, 1)),
-        ("X2", round(p_draw + p_away, 1)),
-        ("12", round(p_home + p_away, 1)),
-    ]
-
-
-# =====================================================
-# 8. GOALS MARKETS
-# =====================================================
-
-def interpret_goal_line(value):
-
-    value = clean_text(value)
-
-    if not value:
-        return None
-
-    try:
-
-        number = float(value)
-
-        if number < 0:
-            return f"Under {abs(number):g}"
-
-        if number > 0:
-            return f"Over {number:g}"
-
-        return None
-
-    except (TypeError, ValueError):
-        return value
-
-
-def analyse_goals(prediction_data):
-
-    under_over = clean_text(
-        prediction_data.get("under_over")
-    )
-
-    goals = prediction_data.get("goals") or {}
-
-    home_goals = interpret_goal_line(
-        goals.get("home")
-    )
-
-    away_goals = interpret_goal_line(
-        goals.get("away")
-    )
-
-    return {
-        "total_goals": under_over,
-        "home_goals": home_goals,
-        "away_goals": away_goals,
-    }
-
-
-# =====================================================
-# 9. FORM SUPPORT
-# =====================================================
-
-def evaluate_form(
-    selection,
-    home_form,
-    away_form
-):
-
-    if selection == "1X":
-
-        count = form_count(home_form, "WD")
-
-        return count is not None and count >= 3
-
-    if selection == "X2":
-
-        count = form_count(away_form, "WD")
-
-        return count is not None and count >= 3
-
-    if selection == "12":
-
-        home_wins = form_count(home_form, "W")
-        away_wins = form_count(away_form, "W")
-
-        return (
-            home_wins is not None
-            and away_wins is not None
-            and (
-                home_wins >= 3
-                or away_wins >= 3
-            )
-        )
-
-    return False
-
-
-# =====================================================
-# 10. DATA COMPLETENESS
-# =====================================================
-
-def calculate_data_completeness(prediction):
-
-    prediction_data = prediction.get("predictions", {}) or {}
-    percentages = prediction_data.get("percent", {}) or {}
-    goals = prediction_data.get("goals", {}) or {}
-
-    home_form = safe_form(prediction, "home")
-    away_form = safe_form(prediction, "away")
-
-    checks = []
-
-    # Three match probabilities
-    checks.extend([
-        pct(percentages.get("home")) is not None,
-        pct(percentages.get("draw")) is not None,
-        pct(percentages.get("away")) is not None,
-    ])
-
-    # Three goal fields
-    checks.extend([
-        clean_text(prediction_data.get("under_over")) is not None,
-        clean_text(goals.get("home")) is not None,
-        clean_text(goals.get("away")) is not None,
-    ])
-
-    # Ten recent form results
-    checks.extend([
-        len(home_form) >= 5,
-        len(away_form) >= 5,
-    ])
-
-    checks.extend([
-        c in "WDL" for c in home_form[:5]
-    ] if len(home_form) >= 5 else [False] * 5)
-
-    checks.extend([
-        c in "WDL" for c in away_form[:5]
-    ] if len(away_form) >= 5 else [False] * 5)
-
-    total = len(checks)
-    available = sum(checks)
-
-    completeness = round(
-        (available / total) * 100, 1
-    ) if total else 0
-
-    return completeness
-
-
-# =====================================================
-# 11. FULL MATCH ANALYSIS
-# =====================================================
-
-def analyse_fixture(fixture, minutes):
-
-    fixture_id = fixture["fixture"]["id"]
-
-    home = fixture["teams"]["home"]["name"]
-    away = fixture["teams"]["away"]["name"]
-
-    league = fixture["league"]["name"]
-
-    ko = kickoff(fixture).strftime("%H:%M")
-
-    item = {
-        "fixture_id": fixture_id,
-        "home": home,
-        "away": away,
-        "league": league,
-        "ko": ko,
-        "minutes": minutes,
-
-        "prediction_available": False,
-
-        "p_home": None,
-        "p_draw": None,
-        "p_away": None,
-
-        "winner": None,
-        "double_chance": [],
-        "goals": {},
-
-        "home_form": "",
-        "away_form": "",
-
-        "form_ok": False,
-
-        "data_completeness": 0,
-        "qualified": False,
-    }
-
-    prediction_result = api(
-        "/predictions",
-        fixture=fixture_id
-    )
-
-    if not prediction_result:
-        return item
-
-    prediction = prediction_result[0]
-
-    prediction_data = (
-        prediction.get("predictions", {}) or {}
-    )
-
-    percentages = (
-        prediction_data.get("percent", {}) or {}
-    )
-
-    p_home = pct(percentages.get("home"))
-    p_draw = pct(percentages.get("draw"))
-    p_away = pct(percentages.get("away"))
-
-    item["p_home"] = p_home
-    item["p_draw"] = p_draw
-    item["p_away"] = p_away
-
-    item["home_form"] = safe_form(
-        prediction, "home"
-    )
-
-    item["away_form"] = safe_form(
-        prediction, "away"
-    )
-
-    item["prediction_available"] = True
-
-    item["winner"] = analyse_winner(
-        prediction_data,
-        home,
-        away,
-        p_home,
-        p_draw,
-        p_away
-    )
-
-    item["double_chance"] = calculate_double_chance(
-        p_home,
-        p_draw,
-        p_away
-    )
-
-    item["goals"] = analyse_goals(
-        prediction_data
-    )
-
-    if item["double_chance"]:
-
-        best_dc = max(
-            item["double_chance"],
-            key=lambda x: x[1]
-        )
-
-        item["form_ok"] = evaluate_form(
-            best_dc[0],
-            item["home_form"],
-            item["away_form"]
-        )
-
-    item["data_completeness"] = (
-        calculate_data_completeness(prediction)
-    )
-
-    item["qualified"] = (
-        item["data_completeness"] >= MIN_DATA_COMPLETENESS
-    )
-
-    return item
-
-
-# =====================================================
-# 12. FORMAT MATCH REPORT
-# =====================================================
-
-def format_match(item):
-
-    esc = html.escape
+        under_over_text = safe_text(under_over)
+
+    home_goals = get_goal_prediction(prediction, "home")
+    away_goals = get_goal_prediction(prediction, "away")
+
+    advice = prediction.get("advice")
+    if not valid_value(advice):
+        advice_text = "غير متوفر"
+    else:
+        advice_text = safe_text(advice)
 
     lines = [
-        f"⚽ <b>{esc(item['home'])} × {esc(item['away'])}</b>",
-        f"🏆 {esc(item['league'])}",
-        f"🕒 {item['ko']} GMT (بعد {item['minutes']} دقيقة)",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"⚽ <b>{home} × {away}</b>",
+        f"🏆 {league} | {country}",
+        f"🕒 {kickoff}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "📊 <b>1. احتمالات الفائز</b>",
+        f"1️⃣ فوز صاحب الأرض: {probability_text(percent.get('home'))}",
+        f"❌ التعادل: {probability_text(percent.get('draw'))}",
+        f"2️⃣ فوز الضيف: {probability_text(percent.get('away'))}",
+        "",
+        "🔐 <b>2. الفرصة المزدوجة</b>",
+        double_chance,
+        "",
+        "⚽ <b>3. مجموع أهداف المباراة</b>",
+        under_over_text,
+        "",
+        "🥅 <b>4. أهداف الفريقين</b>",
+        f"صاحب الأرض: {home_goals}",
+        f"الفريق الضيف: {away_goals}",
+        "",
+        "📈 <b>5. مقارنة الفورمة</b>",
+        f"صاحب الأرض: {get_form(prediction, 'home')}",
+        f"الفريق الضيف: {get_form(prediction, 'away')}",
+        "",
+        "🧠 <b>نصيحة API-Football</b>",
+        advice_text,
+        "",
+        f"📋 اكتمال الحقول المطلوبة: {completeness:.0f}%",
+        "ℹ️ هذه توقعات إحصائية وليست ضماناً للنتيجة.",
     ]
-
-    if not item["prediction_available"]:
-
-        lines.extend([
-            "",
-            "❌ النموذج: لا توجد بيانات توقعات.",
-            "لا يتم اختلاق أي نسب أو توقعات.",
-        ])
-
-    else:
-
-        def show_pct(value):
-            return (
-                f"{value}%"
-                if value is not None
-                else "غير متوفر"
-            )
-
-        lines.extend([
-            "",
-            "🏆 <b>1. نتيجة المباراة</b>",
-            f"فوز صاحب الأرض: {show_pct(item['p_home'])}",
-            f"التعادل: {show_pct(item['p_draw'])}",
-            f"فوز الضيف: {show_pct(item['p_away'])}",
-        ])
-
-        winner = item["winner"] or {}
-
-        if winner.get("winner_name"):
-            lines.append(
-                "توقع الفائز من النموذج: "
-                f"<b>{esc(winner['winner_name'])}</b>"
-            )
-
-        if winner.get("winner_comment"):
-            lines.append(
-                "تعليق النموذج: "
-                f"{esc(winner['winner_comment'])}"
-            )
-
-        if winner.get("selection"):
-            lines.append(
-                "أعلى احتمال منفرد: "
-                f"{winner['selection']} "
-                f"({winner['probability']}%)"
-            )
-
-        lines.extend([
-            "",
-            "🔄 <b>2. Double Chance</b>",
-        ])
-
-        if item["double_chance"]:
-
-            for selection, probability in item["double_chance"]:
-
-                status = (
-                    "✅"
-                    if probability >= DOUBLE_CHANCE_MIN
-                    else "⚠️"
-                )
-
-                lines.append(
-                    f"{selection}: {probability}% {status}"
-                )
-
-        else:
-            lines.append(
-                "بيانات Double Chance غير مكتملة."
-            )
-
-        goals = item["goals"] or {}
-
-        lines.extend([
-            "",
-            "⚽ <b>3. عدد الأهداف</b>",
-        ])
-
-        if goals.get("total_goals"):
-            lines.append(
-                "خط إجمالي الأهداف من النموذج: "
-                f"{esc(goals['total_goals'])}"
-            )
-        else:
-            lines.append(
-                "خط إجمالي الأهداف: غير متوفر"
-            )
-
-        if goals.get("home_goals"):
-            lines.append(
-                "أهداف صاحب الأرض: "
-                f"{esc(goals['home_goals'])}"
-            )
-
-        if goals.get("away_goals"):
-            lines.append(
-                "أهداف الضيف: "
-                f"{esc(goals['away_goals'])}"
-            )
-
-        if not any(goals.values()):
-            lines.append(
-                "لا توجد توقعات أهداف صالحة."
-            )
-
-        lines.extend([
-            "",
-            "📈 <b>4. الفورمة</b>",
-            f"{esc(item['home'])}: "
-            f"{esc(item['home_form'] or 'غير متوفرة')}",
-            f"{esc(item['away'])}: "
-            f"{esc(item['away_form'] or 'غير متوفرة')}",
-            "دعم الفورمة لأفضل Double Chance: "
-            f"{'✅' if item['form_ok'] else '⚠️'}",
-        ])
-
-    lines.extend([
-        "",
-        "📊 <b>اكتمال الإحصائيات</b>",
-        f"نسبة توفر البيانات: {item['data_completeness']}%",
-        (
-            "✅ مستوفية لشرط MATRIX"
-            if item["qualified"]
-            else "❌ غير مستوفية لشرط 95%"
-        ),
-        "",
-        "📰 أخبار الغيابات: غير متوفرة في هذا الفحص.",
-        "📋 التشكيلات الرسمية: غير مستخدمة.",
-    ])
 
     return "\n".join(lines)
 
 
-# =====================================================
-# 13. MAIN RADAR
-# =====================================================
+# ============================================================
+# MAIN RADAR
+# ============================================================
 
 def main():
 
-    global _api_calls
-    global _api_errors
+    if not API_KEY:
+        logging.error("API_FOOTBALL_KEY is missing.")
+        telegram_send("⛔ DAMOUN MATRIX: مفتاح API_FOOTBALL_KEY غير موجود.")
+        sys.exit(1)
 
-    day = NOW.strftime("%Y-%m-%d")
+    if not TG_TOKEN or not TG_CHAT:
+        logging.error("Telegram credentials are missing.")
+        sys.exit(1)
 
-    # Fetch all fixtures for activation day
-    fixtures = api(
-        "/fixtures",
-        date=day,
-        timezone="UTC"
+    start_time = datetime.now(timezone.utc)
+
+    telegram_send(
+        "🛰️ <b>DAMOUN MATRIX RADAR</b>\n"
+        f"📅 التاريخ: {UTC_TODAY} UTC\n"
+        "🔄 بدأ فحص مباريات اليوم التي لم تنطلق بعد.\n"
+        "🎯 الحد الأقصى للتحليل التفصيلي: 50 مباراة\n"
+        "🛡️ سياسة منع اختلاق البيانات مفعّلة."
     )
+
+    fixtures = get_today_fixtures()
 
     if fixtures is None:
+        telegram_send(
+            "⛔ تعذر جلب مباريات اليوم من API-Football.\n"
+            "لم يتم إصدار أي توقعات."
+        )
+        sys.exit(1)
 
-        tg_send_blocks([
-            "🛰️ <b>DAMOUN MATRIX RADAR</b>",
-            f"📅 {day}",
-            "",
-            "❌ تعذر جلب مباريات اليوم من API-Football.",
-            "لم يتم إجراء أي تحليل.",
-            "يرجى إعادة المحاولة لاحقاً."
-        ])
+    candidates = prepare_candidates(fixtures)
 
+    logging.info("Fixtures returned by API: %s", len(fixtures))
+    logging.info("Eligible candidates: %s", len(candidates))
+
+    if not candidates:
+        telegram_send(
+            "📭 <b>DAMOUN MATRIX</b>\n"
+            f"لا توجد مباريات مؤهلة لم يتم انطلاقها بتاريخ {UTC_TODAY} UTC "
+            "ضمن قائمة البطولات المعتمدة."
+        )
         return
 
-    # Find all unstarted matches today
-    unplayed = []
+    analysed = 0
+    rejected = 0
+    api_calls = 1  # Fixtures request
+    prediction_attempts = 0
+    api_errors = 0
 
-    for fixture in fixtures:
+    results = []
 
-        try:
+    for fixture in candidates:
 
-            match_time = kickoff(fixture)
-            status = fixture["fixture"]["status"]["short"]
+        if analysed >= MAX_ANALYSES:
+            break
 
-            if (
-                match_time.date() == NOW.date()
-                and match_time > NOW
-                and status in ("NS", "TBD")
-            ):
+        if prediction_attempts >= MAX_PREDICTION_CALLS:
+            break
 
-                minutes = int(
-                    (match_time - NOW).total_seconds() / 60
-                )
+        fixture_id = get_path(fixture, ("fixture", "id"))
 
-                league_name = fixture["league"]["name"]
+        prediction_attempts += 1
+        api_calls += 1
 
-                if league_name in TOP_LEAGUES:
+        prediction = get_prediction(fixture_id)
 
-                    priority = TOP_LEAGUES[league_name]
-
-                    unplayed.append(
-                        (fixture, minutes, priority)
-                    )
-
-        except (KeyError, TypeError, ValueError):
+        if prediction is None:
+            rejected += 1
+            api_errors += 1
+            logging.warning(
+                "No prediction data for fixture %s",
+                fixture_id
+            )
+            time.sleep(REQUEST_DELAY)
             continue
 
-    # Strong leagues first, then nearest kickoff
-    unplayed.sort(
-        key=lambda entry: (entry[2], entry[1])
-    )
+        completeness, missing = calculate_completeness(prediction)
 
-    # API budget
-    prediction_budget = max(
-        0,
-        MAX_API_CALLS_PER_RUN - _api_calls
-    )
+        if completeness < MIN_DATA_COMPLETENESS:
+            rejected += 1
+            logging.info(
+                "Rejected fixture %s: %.1f%% completeness. Missing: %s",
+                fixture_id,
+                completeness,
+                ", ".join(missing)
+            )
+            time.sleep(REQUEST_DELAY)
+            continue
 
-    prediction_limit = min(
-        MAX_PREDICTIONS,
-        prediction_budget
-    )
-
-    selected = unplayed[:prediction_limit]
-
-    blocks = []
-
-    header = [
-        "🛰️ <b>DAMOUN MATRIX RADAR</b>",
-        f"📅 {day} | {NOW.strftime('%H:%M')} GMT",
-        "",
-        f"📡 المباريات التي جلبها API: {len(fixtures)}",
-        f"⚽ مباريات اليوم المتبقية في الدوريات المختارة: {len(unplayed)}",
-        f"🔍 الحد الأقصى للتحليل: {MAX_PREDICTIONS}",
-        f"📊 المباريات المختارة للتحليل: {len(selected)}",
-        "",
-        "🎯 <b>أسواق التحليل:</b>",
-        "1. Match Winner (1 / X / 2)",
-        "2. Double Chance (1X / X2 / 12)",
-        "3. Total Goals",
-        "4. Home Goals / Away Goals",
-        "",
-        f"📊 الحد الأدنى لاكتمال البيانات: {MIN_DATA_COMPLETENESS}%",
-        f"🔄 عتبة Double Chance: {DOUBLE_CHANCE_MIN}%",
-        "🏆 الأولوية للدوريات القوية المحددة في MATRIX.",
-        "📉 التحقق التاريخي من السوق: غير مطلوب.",
-        "🚫 لا اختلاق للأرقام أو الاحتمالات أو الأخبار.",
-        "",
-        "━━━━━━━━━━━━━━━━"
-    ]
-
-    blocks.append("\n".join(header))
-
-    analysed = []
-    qualified_count = 0
-    rejected_count = 0
-    unavailable_count = 0
-
-    for fixture, minutes, priority in selected:
-
-        try:
-
-            item = analyse_fixture(
+        results.append(
+            analyse_prediction(
                 fixture,
-                minutes
+                prediction,
+                completeness,
             )
+        )
 
-            analysed.append(item)
+        analysed += 1
 
-            if item["qualified"]:
-                qualified_count += 1
-            elif item["prediction_available"]:
-                rejected_count += 1
-            else:
-                unavailable_count += 1
+        logging.info(
+            "Accepted fixture %s | completeness %.1f%%",
+            fixture_id,
+            completeness
+        )
 
-            blocks.append(format_match(item))
+        time.sleep(REQUEST_DELAY)
 
-        except (KeyError, TypeError, ValueError) as error:
+    elapsed = (
+        datetime.now(timezone.utc) - start_time
+    ).total_seconds()
 
-            print(
-                "Match analysis error:",
-                error
-            )
-
-            continue
-
-    # Summary
     summary = [
-        "━━━━━━━━━━━━━━━━",
-        "📊 <b>ملخص DAMOUN MATRIX</b>",
-        "",
-        f"🔍 المباريات التي تم تحليلها: {len(analysed)}",
-        f"✅ مستوفية لشرط 95%: {qualified_count}",
-        f"❌ بيانات غير مكتملة: {rejected_count}",
-        f"⚠️ تعذر الحصول على توقعات: {unavailable_count}",
-        "",
-        f"📡 طلبات API المستعملة: {_api_calls}",
-        f"❗ أخطاء API: {_api_errors}",
-        f"📉 الحصة اليومية المتبقية: {_api_quota_daily or 'غير متوفرة'}",
-        "",
-        "الاختيار يعتمد على قوة الدوري واكتمال البيانات.",
-        "عدم استيفاء الشروط يعني الاستبعاد، وليس تعويض البيانات.",
+        "🛰️ <b>DAMOUN MATRIX — التقرير النهائي</b>",
+        f"📅 التاريخ المعتمد: {UTC_TODAY} UTC",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"📡 المباريات التي جلبها API: {len(fixtures)}",
+        f"🔎 المباريات المرشحة بعد الفلترة: {len(candidates)}",
+        f"🎯 الحد الأقصى للتحليل: {MAX_ANALYSES}",
+        f"📊 محاولات جلب التوقعات: {prediction_attempts}",
+        f"✅ المباريات المقبولة للتحليل: {analysed}",
+        f"⛔ المباريات المستبعدة: {rejected}",
+        f"⚠️ أخطاء أو بيانات توقع غير متاحة: {api_errors}",
+        f"🔢 طلبات API المستعملة في هذه العملية: {api_calls}",
+        f"⏱️ مدة التنفيذ: {elapsed / 60:.1f} دقيقة",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "📌 لا يوجد شرط OddsPortal أو تحقق تاريخي من حركة السوق.",
+        "📌 لا يوجد شرط للتشكيلات الرسمية.",
+        "📌 لا يتم اعتبار البيانات الناقصة صفراً.",
+        "📌 لم يتم اختلاق توافق مع BetMines أو FootyStats أو Forebet.",
     ]
 
-    blocks.append("\n".join(summary))
+    if analysed == 0:
+        summary.append("")
+        summary.append(
+            "⚠️ لم يتم العثور على مباريات تستوفي شرط اكتمال البيانات."
+        )
 
-    # Send all report blocks
-    tg_send_blocks(blocks)
+    telegram_send("\n".join(summary))
 
+    for result in results:
+        telegram_send(result)
+        time.sleep(1)
 
-# =====================================================
-# 14. START
-# =====================================================
+    logging.info("DAMOUN MATRIX finished.")
+
 
 if __name__ == "__main__":
     main()
