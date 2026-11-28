@@ -1,4 +1,3 @@
-
 # -*- coding: utf-8 -*-
 # DAMOUN MATRIX — Manual Daily Multi-Market Radar
 # API-Football Free Plan
@@ -990,4 +989,95 @@ def main():
                     fixture["league"]["name"]
                 )
 
-      
+  match_time = kickoff(
+                    fixture
+                ).strftime("%H:%M")
+
+                remaining_lines.append(
+                    f"• {home} × {away} | "
+                    f"{match_time} GMT | {league}"
+                )
+
+            except (KeyError, TypeError):
+                continue
+
+        remaining_lines.append(
+            "لم يتم جلب توقعات API لهذه المباريات."
+        )
+
+        blocks.append(
+            "\n".join(remaining_lines)
+        )
+
+    # =================================================
+    # SUMMARY
+    # =================================================
+
+    prediction_errors = sum(
+        1 for item in analysed
+        if not item["prediction_available"]
+    )
+
+    summary = [
+
+        "━━━━━━━━━━━━━━━━",
+
+        "🧾 <b>ملخص التشغيل</b>",
+
+        f"المباريات المتبقية اليوم: {len(unplayed)}",
+
+        f"المباريات المحللة: {len(analysed)}",
+
+        f"المباريات التي لم تتوفر توقعاتها: "
+        f"{prediction_errors}",
+
+        f"المباريات غير المحللة تفصيلياً: "
+        f"{len(not_analysed)}",
+
+        "",
+
+        "الأسواق: الفوز + Double Chance + الأهداف",
+
+        "حركة السوق: غير متحققة",
+
+        "الغيابات: لا معلومات موثوقة متاحة",
+
+        "التشكيلات: غير مستخدمة",
+
+        "",
+
+        "🛡️ ZERO FABRICATION POLICY",
+
+        "لا أرقام مختلقة — لا ثقة مصطنعة — "
+        "PASS عند نقص البيانات.",
+
+        "",
+
+        f"API requests: {_api_calls}",
+
+        f"API errors: {_api_errors}",
+
+        f"Daily remaining: "
+        f"{_api_quota_daily or 'غير متاح'}",
+
+        f"Minute remaining: "
+        f"{_api_quota_minute or 'غير متاح'}",
+    ]
+
+    if fixtures_failed:
+
+        summary.append(
+            "⚠️ تعذر جلب بيانات المباريات؛ "
+            "القائمة قد تكون غير مكتملة."
+        )
+
+    blocks.append(
+        "\n".join(summary)
+    )
+
+    # Send Telegram report
+    tg_send_blocks(blocks)
+
+
+if __name__ == "__main__":
+    main()
