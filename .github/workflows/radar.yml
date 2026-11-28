@@ -1,3 +1,4 @@
+
 name: DAMOUN-MATRIX
 
 on:
@@ -14,7 +15,7 @@ jobs:
   scan:
     name: DAMOUN MATRIX manual scan
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout repository
@@ -34,4 +35,3 @@ jobs:
           TG_CHAT: ${{ secrets.TG_CHAT }}
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
         run: python bot.py
-        
