@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-DAMOUN MATRIX RADAR — public-source edition
+DAMOUN MATRIX RADAR — API-Football Exclusive Edition
 - Scans not-started fixtures on the current UTC date.
 - Maximum 30 fixtures analysed.
-- Hard limit: 50 API-Football requests per run, including fixtures.
-- Only publishes Over 2.5 (>=90%) and Home/Away win (>=85%).
-- Public website pages only; no paid APIs, no fabricated probabilities.
+- Hard limit: 50 new API-Football requests per run.
+- Exclusive reliance on API-Football predictions (no external sites, no Playwright).
+- Publishes only two markets: Over 2.5 Goals & Match Winner (Home/Away, no Draw).
+- Automatically falls back to last cached data if API quota/budget is exhausted.
 """
 
 import os
@@ -15,13 +16,11 @@ import time
 import html
 import json
 import logging
-import unicodedata
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import requests
-from bs4 import BeautifulSoup
 
 API_BASE = "https://v3.football.api-sports.io"
 API_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
@@ -30,39 +29,20 @@ TG_CHAT = os.getenv("TG_CHAT", "").strip()
 
 MAX_ANALYSES = 30
 MAX_API_REQUESTS = 50
-MIN_OVER25 = 90.0
-MIN_WIN = 85.0
-
 REQUEST_TIMEOUT = 22
 API_DELAY = 0.35
-WEB_DELAY = 0.8
+
 CACHE_DIR = Path(os.getenv("MATRIX_CACHE_DIR", ".matrix_cache"))
 CACHE_FILE = CACHE_DIR / "api_cache.json"
 FIXTURES_TTL = 8 * 60 * 60
 PREDICTION_TTL = 4 * 60 * 60
 UTC_TODAY = datetime.now(timezone.utc).date().isoformat()
 
-# Public pages only. A source is marked unavailable if the page cannot be read.
-SOURCES = {
-    "RueDesJoueurs": "https://www.ruedesjoueurs.com/pronostics/foot.html",
-    "EaglePredict": "https://eaglepredict.com/today-football-predictions",
-    "SportyTrader": "https://www.sportytrader.com/en/betting-tips/football/",
-    "BetMines": "https://betmines.com/predictions",
-    "Forebet": "https://www.forebet.com/en/football-tips-and-predictions-for-today",
-    "FootyStats": "https://footystats.org/predictions",
-}
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; DAMOUN-MATRIX/2.0; +https://github.com/)",
-    "Accept": "text/html,application/json;q=0.9,*/*;q=0.8",
-}
-session = requests.Session()
-session.headers.update(HEADERS)
 api_session = requests.Session()
 api_session.headers.update({
     "x-apisports-key": API_KEY,
     "Accept": "application/json",
-    "User-Agent": "DAMOUN-MATRIX/2.0",
+    "User-Agent": "DAMOUN-MATRIX/3.0",
 })
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -92,11 +72,12 @@ def save_api_cache() -> None:
         logging.error("Could not save API cache: %s", exc)
 
 
-def cache_get(key: str, ttl: int) -> Optional[Dict[str, Any]]:
+def cache_get(key: str, ttl: int, allow_stale: bool = False) -> Optional[Dict[str, Any]]:
     item = API_CACHE.get(key)
     if not isinstance(item, dict):
         return None
-    if time.time() - float(item.get("saved_at", 0)) > ttl:
+    age = time.time() - float(item.get("saved_at", 0))
+    if not allow_stale and age > ttl:
         return None
     value = item.get("data")
     return value if isinstance(value, dict) else None
@@ -112,7 +93,8 @@ class ApiBudget:
         self.maximum = maximum
         self.used = 0
         self.cache_hits = 0
-        self.cache_misses = 0
+        self.stale_fallbacks = 0
+        self.quota_exhausted = False
 
     @property
     def remaining(self) -> int:
@@ -120,16 +102,25 @@ class ApiBudget:
 
     def get(self, endpoint: str, params: Dict[str, Any], cache_ttl: int = 0) -> Optional[Dict[str, Any]]:
         cache_key = endpoint + "?" + json.dumps(params, sort_keys=True, ensure_ascii=False)
+        
+        # 1. Check fresh cache first to save API credits
         if cache_ttl:
-            cached = cache_get(cache_key, cache_ttl)
+            cached = cache_get(cache_key, cache_ttl, allow_stale=False)
             if cached is not None:
                 self.cache_hits += 1
-                logging.info("API cache HIT: %s", endpoint)
+                logging.info("API cache HIT (fresh): %s", endpoint)
                 return cached
-            self.cache_misses += 1
-        if self.remaining <= 0:
-            logging.warning("API-Football request budget exhausted.")
+
+        # 2. If run budget is exhausted or API daily quota is reached, fallback to last saved cache
+        if self.remaining <= 0 or self.quota_exhausted:
+            stale = cache_get(cache_key, cache_ttl, allow_stale=True)
+            if stale is not None:
+                self.stale_fallbacks += 1
+                logging.info("API quota/budget reached -> using STALE cache fallback: %s", endpoint)
+                return stale
             return None
+
+        # 3. Perform new API request
         self.used += 1
         try:
             response = api_session.get(
@@ -137,16 +128,30 @@ class ApiBudget:
             )
             response.raise_for_status()
             data = response.json()
-            if data.get("errors"):
-                logging.error("API-Football error: %s", data.get("errors"))
+            errors = data.get("errors")
+            if errors:
+                logging.error("API-Football error: %s", errors)
+                err_str = str(errors).lower()
+                if "requests" in err_str or "limit" in err_str or "quota" in err_str:
+                    self.quota_exhausted = True
+                # Fallback to last cached data on API error
+                stale = cache_get(cache_key, cache_ttl, allow_stale=True)
+                if stale is not None:
+                    self.stale_fallbacks += 1
+                    logging.info("API error -> using STALE cache fallback: %s", endpoint)
+                    return stale
                 return None
+
             if cache_ttl:
                 cache_put(cache_key, data)
             return data
         except (requests.RequestException, ValueError) as exc:
             logging.error("API-Football request failed (%s): %s", endpoint, exc)
+            stale = cache_get(cache_key, cache_ttl, allow_stale=True)
+            if stale is not None:
+                self.stale_fallbacks += 1
+                return stale
             return None
-
 
 
 def tg_send(message: str) -> bool:
@@ -195,195 +200,6 @@ def clean(value: Any) -> str:
     return html.escape(str(value).strip())
 
 
-def normalize(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value or "")
-    value = "".join(ch for ch in value if not unicodedata.combining(ch))
-    value = value.lower().replace("&", " and ")
-    # Preserve decimal points, percent signs and plus signs for market evidence.
-    value = re.sub(r"[^a-z0-9.%+]+", " ", value)
-    return re.sub(r"\s+", " ", value).strip()
-
-
-def team_aliases(name: str) -> List[str]:
-    base = normalize(name)
-    aliases = {base}
-    # Keep full name and a conservative token phrase; avoid one-letter tokens.
-    words = [w for w in base.split() if len(w) > 2 and w not in {
-        "fc", "cf", "sc", "ac", "club", "the", "city", "united"
-    }]
-    if len(words) >= 2:
-        aliases.add(" ".join(words))
-    if words:
-        aliases.add(words[-1])
-    return [x for x in aliases if len(x) >= 4]
-
-
-def probability(value: Any) -> Optional[float]:
-    if value is None:
-        return None
-    match = re.search(r"(?<!\d)(\d{1,3}(?:[.,]\d+)?)\s*%", str(value))
-    if not match:
-        # API-Football sometimes returns a numeric percentage without %.
-        try:
-            n = float(str(value).strip())
-            return n if 0 <= n <= 100 else None
-        except (TypeError, ValueError):
-            return None
-    try:
-        n = float(match.group(1).replace(",", "."))
-        return n if 0 <= n <= 100 else None
-    except ValueError:
-        return None
-
-
-def fetch_public_sources() -> Dict[str, Dict[str, Any]]:
-    """Fetch public pages with requests, then a normal headless browser fallback.
-    Does not attempt to defeat CAPTCHAs, paywalls, logins or access controls.
-    """
-    results: Dict[str, Dict[str, Any]] = {}
-    browser = None
-    playwright = None
-    for name, url in SOURCES.items():
-        item: Dict[str, Any] = {"ok": False, "text": "", "url": url,
-                                "method": "requests", "status": "unavailable"}
-        try:
-            r = session.get(url, timeout=REQUEST_TIMEOUT)
-            item["http_status"] = r.status_code
-            item["final_url"] = r.url
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            # Include JSON-LD text as well as visible text; do not treat scripts as instructions.
-            jsonld = " ".join(tag.get_text(" ", strip=True) for tag in soup.find_all(
-                "script", attrs={"type": "application/ld+json"}))
-            for tag in soup(["script", "style", "noscript", "svg"]):
-                tag.decompose()
-            visible = soup.get_text(" ", strip=True)
-            text_value = re.sub(r"\s+", " ", visible + " " + jsonld).strip()
-            if len(text_value) < 120:
-                raise RuntimeError("HTTP 200 but page text is too short (likely JS shell)")
-            item.update(ok=True, text=text_value, status="page_loaded", method="requests")
-        except Exception as req_exc:
-            item["requests_error"] = f"{type(req_exc).__name__}: {req_exc}"
-            # Browser fallback for JS-rendered pages or ordinary request failures.
-            try:
-                if browser is None:
-                    from playwright.sync_api import sync_playwright
-                    playwright = sync_playwright().start()
-                    browser = playwright.chromium.launch(headless=True)
-                page = browser.new_page(user_agent=HEADERS["User-Agent"])
-                response = page.goto(url, wait_until="domcontentloaded", timeout=35000)
-                item["browser_http_status"] = response.status if response else None
-                page.wait_for_timeout(1800)
-                title = (page.title() or "").lower()
-                body = page.locator("body").inner_text(timeout=10000)
-                body = re.sub(r"\s+", " ", body).strip()
-                page.close()
-                challenge_terms = ("verify you are human", "checking your browser", "captcha",
-                                   "access denied", "unusual traffic")
-                if any(term in (title + " " + body[:1200]).lower() for term in challenge_terms):
-                    item.update(status="blocked_or_challenge", method="playwright",
-                                browser_error="Site presented an anti-bot/access challenge")
-                elif len(body) >= 120:
-                    item.update(ok=True, text=body, status="page_loaded", method="playwright")
-                else:
-                    item.update(status="empty_page", method="playwright",
-                                browser_error="Rendered page contained insufficient text")
-            except Exception as browser_exc:
-                item.update(status="browser_failed", method="playwright",
-                            browser_error=f"{type(browser_exc).__name__}: {browser_exc}")
-        results[name] = item
-        logging.info("Source %s status=%s method=%s chars=%s", name,
-                     item.get("status"), item.get("method"), len(item.get("text", "")))
-        time.sleep(WEB_DELAY)
-    if browser is not None:
-        try:
-            browser.close()
-            playwright.stop()
-        except Exception:
-            pass
-    return results
-
-
-
-def find_match_snippets(page_text: str, home: str, away: str) -> List[str]:
-    """Find local text windows containing both team names; no match-name guessing."""
-    text = normalize(page_text)
-    h_aliases = team_aliases(home)
-    a_aliases = team_aliases(away)
-    hits = []
-    # Work on normalized text; retain nearby context for evidence extraction.
-    for ha in h_aliases:
-        hp = text.find(ha)
-        if hp < 0:
-            continue
-        for aa in a_aliases:
-            ap = text.find(aa, max(0, hp - 700))
-            if ap < 0:
-                ap = text.find(aa, hp + len(ha))
-            if ap >= 0 and abs(ap - hp) <= 1200:
-                lo = max(0, min(hp, ap) - 180)
-                hi = min(len(text), max(hp, ap) + 260)
-                hits.append(text[lo:hi])
-    # Deduplicate snippets.
-    return list(dict.fromkeys(hits))[:3]
-
-
-def probability_near_market(snippet: str, market_pattern: str) -> Optional[float]:
-    """Require a percentage explicitly labelled as probability or adjacent to the market."""
-    match = re.search(market_pattern, snippet, re.I)
-    if not match:
-        return None
-    tail = snippet[match.end():match.end() + 85]
-    labelled = re.search(
-        r"(?:probability|chance|confidence|probabilit[eé]|probabilidad|probabilidade)"
-        r"[^0-9%]{0,24}(\d{1,3}(?:[.,]\d+)?\s*%)", tail, re.I
-    )
-    if labelled:
-        return probability(labelled.group(1))
-    # Some sites place the market and its probability side by side without a label.
-    adjacent = re.match(r"[\s:|–—-]{0,8}(\d{1,3}(?:[.,]\d+)?\s*%)", tail)
-    return probability(adjacent.group(1)) if adjacent else None
-
-
-def source_evidence(source_data: Dict[str, Dict[str, Any]],
-                    home: str, away: str) -> Dict[str, List[Dict[str, Any]]]:
-    evidence = {"over25": [], "winner": []}
-    for source, item in source_data.items():
-        if not item.get("ok"):
-            continue
-        snippets = find_match_snippets(item.get("text", ""), home, away)
-        item["matched_fixtures"] = item.get("matched_fixtures", 0) + (1 if snippets else 0)
-        for snippet in snippets:
-            over = bool(re.search(
-                r"(over\s*2[.,]5|over\s+2\s+5|plus\s+de\s*2[.,]5|plus de 2 5|\+\s*2[.,]5|more than 2[.,]5)",
-                snippet
-            ))
-            if over:
-                market_pattern = r"(over\s*2[.,]5|over\s+2\s+5|plus\s*de\s*2[.,]5|plus de 2 5|\+\s*2[.,]5|more than 2[.,]5)"
-                pct = probability_near_market(snippet, market_pattern)
-                item["over_tips_extracted"] = item.get("over_tips_extracted", 0) + 1
-                evidence["over25"].append({
-                    "source": source, "tip": "Over 2.5", "probability": pct,
-                    "snippet": snippet[:260]
-                })
-            # Directional winner tips are evidence only, never converted into %.
-            home_n, away_n = normalize(home), normalize(away)
-            if re.search(r"(win|winner|to win|victory|victoire|gagne|s impose|straight win)", snippet):
-                if any(alias in snippet for alias in team_aliases(home)):
-                    item["winner_tips_extracted"] = item.get("winner_tips_extracted", 0) + 1
-                    evidence["winner"].append({
-                        "source": source, "tip": "HOME", "probability": None,
-                        "snippet": snippet[:260]
-                    })
-                elif any(alias in snippet for alias in team_aliases(away)):
-                    item["winner_tips_extracted"] = item.get("winner_tips_extracted", 0) + 1
-                    evidence["winner"].append({
-                        "source": source, "tip": "AWAY", "probability": None,
-                        "snippet": snippet[:260]
-                    })
-    return evidence
-
-
 def get_fixtures(budget: ApiBudget) -> Optional[List[Dict[str, Any]]]:
     logging.info("Fetching fixtures for %s UTC", UTC_TODAY)
     data = budget.get("fixtures", {"date": UTC_TODAY, "timezone": "UTC"}, cache_ttl=FIXTURES_TTL)
@@ -422,91 +238,85 @@ def kickoff(fixture: Dict[str, Any]) -> str:
         return "N/A"
 
 
-def api_market_data(pred: Dict[str, Any], fixture: Dict[str, Any]) -> Dict[str, Any]:
-    pct = pred.get("percent") if isinstance(pred.get("percent"), dict) else {}
-    hp = probability(pct.get("home"))
-    dp = probability(pct.get("draw"))
-    ap = probability(pct.get("away"))
+def evaluate_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Evaluates strictly based on API-Football's own prediction fields:
+    1. Over 2.5 Goals: checks 'under_over' for +2.5 or Over 2.5.
+    2. Match Winner: checks 'winner' (Home or Away), strictly excluding Draw / Double Chance.
+    Displays raw strength/advice provided by API without fabricating percentages.
+    """
+    home_name = path(fixture, "teams", "home", "name") or "Home"
+    away_name = path(fixture, "teams", "away", "name") or "Away"
     home_id = path(fixture, "teams", "home", "id")
     away_id = path(fixture, "teams", "away", "id")
+
+    pred = pred_wrapper.get("predictions") if isinstance(pred_wrapper.get("predictions"), dict) else pred_wrapper
+    if not isinstance(pred, dict):
+        return {"valid": False}
+
+    advice = str(pred.get("advice") or "").strip()
+    under_over = str(pred.get("under_over") or "").strip()
+    win_or_draw = pred.get("win_or_draw")
     winner_id = path(pred, "winner", "id")
-    win_side, win_pct = None, None
-    if winner_id == home_id and hp is not None:
-        win_side, win_pct = "HOME", hp
-    elif winner_id == away_id and ap is not None:
-        win_side, win_pct = "AWAY", ap
-    elif hp is not None and ap is not None:
-        if hp > ap:
-            win_side, win_pct = "HOME", hp
-        elif ap > hp:
-            win_side, win_pct = "AWAY", ap
-    under_over = str(pred.get("under_over") or "")
-    over_tip = bool(re.search(r"over\s*2[.,]5|\+\s*2[.,]5", under_over, re.I))
-    return {
-        "home_pct": hp, "draw_pct": dp, "away_pct": ap,
-        "winner_side": win_side, "winner_pct": win_pct,
-        "over_tip": over_tip, "under_over": under_over,
-        "advice": pred.get("advice"),
-    }
+    winner_name = str(path(pred, "winner", "name") or "").strip()
+    winner_comment = str(path(pred, "winner", "comment") or "").strip()
 
+    pct = pred.get("percent") if isinstance(pred.get("percent"), dict) else {}
+    home_strength = str(pct.get("home") or "").strip()
+    draw_strength = str(pct.get("draw") or "").strip()
+    away_strength = str(pct.get("away") or "").strip()
 
-def mean(values: List[float]) -> Optional[float]:
-    return sum(values) / len(values) if values else None
-
-
-def evaluate(fixture: Dict[str, Any], pred: Dict[str, Any],
-             evidence: Dict[str, List[Dict[str, Any]]]) -> Dict[str, Any]:
-    home = path(fixture, "teams", "home", "name") or "Home"
-    away = path(fixture, "teams", "away", "name") or "Away"
-    api = api_market_data(pred, fixture)
-
-    # Over 2.5: API-Football provides a directional tip, not a numeric probability.
-    over_values = [
-        e["probability"] for e in evidence["over25"]
-        if e.get("probability") is not None
-    ]
-    over_score = mean(over_values)
-    over_sources = sorted({e["source"] for e in evidence["over25"]})
-    over_pass = over_score is not None and over_score >= MIN_OVER25
-
-    # Match winner: API-Football's published home/away probability is numeric.
-    # Public site tips are corroboration only unless they publish a clear numeric
-    # probability for the selected side (generic parser deliberately does not guess).
-    win_side = api["winner_side"]
-    win_score = api["winner_pct"]
-    winner_tips = evidence["winner"]
-    supporting = sorted({
-        e["source"] for e in winner_tips if e.get("tip") == win_side
-    }) if win_side else []
-    opposing = sorted({
-        e["source"] for e in winner_tips if e.get("tip") != win_side
-    }) if win_side else []
-    win_pass = (
-        win_side in ("HOME", "AWAY")
-        and win_score is not None
-        and win_score >= MIN_WIN
-        and not opposing
+    # 1. Market: Over 2.5 Goals
+    over_pass = bool(re.search(r"(?:^|\s|\+)(?:over\s*)?2[.,]5(?:\s|$)", under_over, re.I)) and (
+        "under" not in under_over.lower() and "-" not in under_over
     )
 
+    # 2. Market: Match Winner (Home or Away only, exclude Draw)
+    is_draw_prediction = (
+        win_or_draw is True
+        or "draw" in advice.lower()
+        or "or" in advice.lower()
+        or "double chance" in advice.lower()
+        or "draw" in winner_comment.lower()
+    )
+
+    win_side = None
+    win_strength = None
+    if not is_draw_prediction:
+        if winner_id == home_id:
+            win_side = "HOME"
+            win_strength = home_strength
+        elif winner_id == away_id:
+            win_side = "AWAY"
+            win_strength = away_strength
+
+    win_pass = win_side in ("HOME", "AWAY")
+
     return {
-        "home": home, "away": away, "api": api,
-        "over_score": over_score, "over_sources": over_sources,
+        "valid": over_pass or win_pass,
+        "home": home_name,
+        "away": away_name,
         "over_pass": over_pass,
-        "win_side": win_side, "win_score": win_score,
-        "winner_support": supporting, "winner_opposition": opposing,
+        "under_over": under_over,
         "win_pass": win_pass,
-        "over_evidence": evidence["over25"],
+        "win_side": win_side,
+        "winner_name": winner_name,
+        "win_strength": win_strength,
+        "winner_comment": winner_comment,
+        "advice": advice,
+        "raw_percent": f"1: {home_strength} | X: {draw_strength} | 2: {away_strength}" if any([home_strength, draw_strength, away_strength]) else ""
     }
 
 
-def pct_text(v: Optional[float]) -> str:
-    return f"{v:.1f}%" if v is not None else "غير متوفر"
+def format_message(fixture: Dict[str, Any], res: Dict[str, Any]) -> Optional[str]:
+    if not res.get("valid"):
+        return None
 
-
-def market_message(fixture: Dict[str, Any], result: Dict[str, Any]) -> Optional[str]:
-    home, away = clean(result["home"]), clean(result["away"])
+    home = clean(res["home"])
+    away = clean(res["away"])
     league = clean(path(fixture, "league", "name") or "بطولة غير محددة")
     country = clean(path(fixture, "league", "country") or "")
+
     lines = [
         "━━━━━━━━━━━━━━━━━━━━",
         f"⚽ <b>{home} × {away}</b>",
@@ -514,24 +324,21 @@ def market_message(fixture: Dict[str, Any], result: Dict[str, Any]) -> Optional[
         f"🕒 {kickoff(fixture)}",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
-    picks = []
-    if result["over_pass"]:
-        sources = ", ".join(result["over_sources"]) or "غير محدد"
-        picks.append(
-            f"⚽ <b>أكثر من 2.5 هدف: {pct_text(result['over_score'])}</b>\n"
-            f"المصادر ذات النسبة الرقمية: {clean(sources)}"
-        )
-    if result["win_pass"]:
-        side = "فوز صاحب الأرض (1)" if result["win_side"] == "HOME" else "فوز الضيف (2)"
-        support = ", ".join(result["winner_support"]) or "لا توجد توصيات اتجاهية داعمة"
-        picks.append(
-            f"🏆 <b>{side}: {pct_text(result['win_score'])}</b>\n"
-            f"توصيات داعمة: {clean(support)}"
-        )
-    if not picks:
-        return None
-    lines.extend(picks)
-    lines.append("ℹ️ النسب المنشورة/المتاحة ليست ضماناً للنتيجة.")
+
+    if res["over_pass"]:
+        lines.append(f"⚽ <b>Over 2.5 Goals</b> (توقع API: {clean(res['under_over'])})")
+
+    if res["win_pass"]:
+        side_label = f"فوز المضيف ({home})" if res["win_side"] == "HOME" else f"فوز الضيف ({away})"
+        strength_info = f" | قوة التوقع (API): {clean(res['win_strength'])}" if res["win_strength"] else ""
+        comment_info = f" ({clean(res['winner_comment'])})" if res["winner_comment"] else ""
+        lines.append(f"🏆 <b>{side_label}</b>{strength_info}{comment_info}")
+
+    if res["advice"]:
+        lines.append(f"📌 نصيحة API-Football: {clean(res['advice'])}")
+    if res["raw_percent"]:
+        lines.append(f"📊 مؤشر التوزيع (API): {clean(res['raw_percent'])}")
+
     return "\n".join(lines)
 
 
@@ -545,112 +352,91 @@ def main() -> None:
 
     started = datetime.now(timezone.utc)
     budget = ApiBudget(MAX_API_REQUESTS)
+
     tg_send(
         "🛰️ <b>DAMOUN MATRIX RADAR</b>\n"
         f"📅 التاريخ: {UTC_TODAY} UTC\n"
-        "🔎 فحص مباريات اليوم التي لم تنطلق بعد.\n"
+        "⚙️ المصدر: API-Football حصرياً\n"
         f"🎯 الحد الأقصى للتحليل: {MAX_ANALYSES} مباراة\n"
-        f"🔢 سقف API-Football: {MAX_API_REQUESTS} طلباً إجمالاً\n"
-        "🎯 الأسواق: Over 2.5 (90%) و فوز صاحب الأرض/الضيف (85%).\n"
-        "🛡️ منع اختلاق النسب والبيانات مفعّل."
+        f"🔢 سقف الطلبات الجديدة: {MAX_API_REQUESTS} طلباً\n"
+        "📌 الأسواق: Over 2.5 Goals و فوز أحد الفريقين (بدون تعادل).\n"
+        "♻️ نظام إعادة استعمال البيانات المحفوظة (Cache) مفعّل تلقائياً."
     )
 
-    # Public pages are fetched once per run; a failed page is explicitly unavailable.
-    sources = fetch_public_sources()
     fixtures = get_fixtures(budget)
     if fixtures is None:
-        tg_send("⛔ تعذر جلب المباريات من API-Football. لم يتم إصدار توقعات.")
+        tg_send("⛔ تعذر جلب المباريات من API-Football ولا توجد بيانات محفوظة صالحة.")
         sys.exit(1)
 
     candidates = [f for f in fixtures if is_upcoming_today(f)]
     candidates.sort(key=lambda f: path(f, "fixture", "date") or "")
 
-    unavailable = [name for name, data in sources.items() if not data.get("ok")]
-    results, analysed, no_prediction = [], 0, 0
-    cached_or_fetched_attempts = 0
+    results: List[str] = []
+    analysed = 0
+    no_prediction = 0
 
-    # Continue through the full fixture list until 30 usable prediction records
-    # have been analysed or the 50-request API budget is exhausted.
     for fixture in candidates:
         if analysed >= MAX_ANALYSES:
             break
+
         fid = path(fixture, "fixture", "id")
-        cache_key = "predictions?" + json.dumps({"fixture": fid}, sort_keys=True)
-        has_fresh_cache = cache_get(cache_key, PREDICTION_TTL) is not None
-        if budget.remaining <= 0 and not has_fresh_cache:
+        if not fid:
             continue
+
         pred = get_prediction(budget, fid)
-        cached_or_fetched_attempts += 1
         if pred is None:
             no_prediction += 1
+            if budget.remaining <= 0 or budget.quota_exhausted:
+                # Stop iterating uncached fixtures if budget is empty
+                continue
             time.sleep(API_DELAY)
             continue
+
         analysed += 1
-        home = path(fixture, "teams", "home", "name") or ""
-        away = path(fixture, "teams", "away", "name") or ""
-        evidence = source_evidence(sources, home, away)
-        result = evaluate(fixture, pred, evidence)
-        message = market_message(fixture, result)
-        if message:
-            results.append(message)
-        time.sleep(API_DELAY)
+        evaluation = evaluate_api_prediction(fixture, pred)
+        msg = format_message(fixture, evaluation)
+        if msg:
+            results.append(msg)
+
+        if budget.used > 0 and not budget.quota_exhausted:
+            time.sleep(API_DELAY)
 
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-    over_count = sum("أكثر من 2.5 هدف" in r for r in results)
-    win_count = sum(("فوز صاحب الأرض" in r or "فوز الضيف" in r) for r in results)
+    over_count = sum("Over 2.5 Goals" in r for r in results)
+    win_count = sum(("فوز المضيف" in r or "فوز الضيف" in r) for r in results)
+
     summary = [
         "🛰️ <b>DAMOUN MATRIX — التقرير النهائي</b>",
         f"📅 {UTC_TODAY} UTC",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"📡 مباريات API-Football المسترجعة: {len(fixtures)}",
-        f"🔎 المباريات القادمة اليوم: {len(candidates)}",
-        f"🎯 الحد الأقصى للتحليل: {MAX_ANALYSES}",
-        f"📊 مباريات حلّلها API: {analysed}",
-        f"⚠️ مباريات بلا بيانات توقع API: {no_prediction}",
-        f"⚽ اختيارات Over 2.5 المقبولة: {over_count}",
-        f"🏆 اختيارات فوز فريق المقبولة: {win_count}",
-        f"🔢 طلبات API-Football الجديدة: {budget.used}/{MAX_API_REQUESTS}",
-        f"♻️ بيانات أُعيد استعمالها من Cache: {budget.cache_hits}",
-        f"⏱️ مدة التنفيذ: {elapsed/60:.1f} دقيقة",
+        f"📡 مباريات اليوم في الجدول: {len(fixtures)}",
+        f"🔎 المباريات القادمة (لم تبدأ): {len(candidates)}",
+        f"📊 مباريات تم تحليلها: {analysed}/{MAX_ANALYSES}",
+        f"⚠️ مباريات بلا بيانات كافية من API: {no_prediction}",
+        f"⚽ اختيارات Over 2.5 Goals: {over_count}",
+        f"🏆 اختيارات فوز فريق: {win_count}",
+        f"🔢 طلبات API الجديدة المستهلكة: {budget.used}/{MAX_API_REQUESTS}",
+        f"♻️ بيانات حديثة أُعيد استعمالها (Cache): {budget.cache_hits}",
+        f"🗄️ بيانات احتياطية عند نفاد الرصيد (Fallback): {budget.stale_fallbacks}",
+        f"⏱️ مدة التنفيذ: {elapsed:.1f} ثانية",
         "━━━━━━━━━━━━━━━━━━━━",
-        "📚 المصادر العامة التي تمت قراءتها:",
+        "📌 التوقعات مبنية حصرياً على API-Football دون أي اختلاق لنسب مئوية.",
     ]
-    for name, data in sources.items():
-        status = "تم تحميل الصفحة" if data.get("ok") else data.get("status", "غير متاح")
-        method = data.get("method", "-")
-        code = data.get("browser_http_status", data.get("http_status"))
-        detail = f" | HTTP {code}" if code else ""
-        summary.append(f"• {name}: {status} ({method}){detail}")
-        if data.get("ok"):
-            summary.append(
-                f"  مباريات طابقتها: {data.get('matched_fixtures', 0)} | "
-                f"توصيات Over 2.5: {data.get('over_tips_extracted', 0)} | "
-                f"توصيات فوز: {data.get('winner_tips_extracted', 0)}"
-            )
-        if not data.get("ok"):
-            reason = data.get("browser_error") or data.get("requests_error") or "سبب غير محدد"
-            summary.append(f"  السبب: {str(reason)[:180]}")
-    pages_with_text = sum(1 for x in sources.values() if x.get("ok"))
-    summary.extend([
-        f"🌐 صفحات المواقع المحمّلة فعلياً: {pages_with_text}/6 (لا يعني ذلك بالضرورة استخراج توقعات)",
-        "━━━━━━━━━━━━━━━━━━━━",
-        "📌 API-Football لا يقدم نسبة رقمية مباشرة لسوق Over 2.5؛ لذلك لا نحول اختياره النصي إلى نسبة.",
-        "📌 توصيات المواقع الاتجاهية لا تُحوّل إلى نسب مئوية.",
-        "📌 نسب المواقع تُحتسب فقط إذا ظهرت رقمياً بجوار سوق المباراة.",
-        "📌 تعذر الوصول إلى أي موقع لا يعني أنه أعطى توصية مؤيدة أو معارضة.",
-        "📌 عتبات 90% و85% شروط انتقاء وليست ضماناً أو معدل دقة مثبتاً.",
-    ])
-    if unavailable:
-        summary.append("⚠️ مواقع تعذر الوصول إليها: " + ", ".join(unavailable))
+
+    if budget.quota_exhausted or budget.remaining == 0:
+        summary.append("⚠️ تنبيه: تم بلوغ حد الطلبات، واستُخدمت آخر البيانات المحفوظة المتاحة.")
+
     if not results:
-        summary.append("📭 لم تظهر اختيارات تستوفي الشروط الرقمية المحددة في هذه الجولة.")
+        summary.append("📭 لم تتوفر توقعات تطابق شروط السوقين في هذه الجولة.")
+
     tg_send("\n".join(summary))
+
     for message in results:
         tg_send(message)
         time.sleep(0.7)
+
     save_api_cache()
-    logging.info("Finished. API calls: %s/%s", budget.used, MAX_API_REQUESTS)
-
-
-if __name__ == "__main__":
-    main()
+    logging.info(
+        "Finished. New API calls: %s/%s | Cache hits: %s | Stale fallbacks: %s",
+        budget.used, MAX_API_REQUESTS, budget.cache_hits, budget.stale_fallbacks
+    )
