@@ -440,3 +440,5 @@ def main() -> None:
         "Finished. New API calls: %s/%s | Cache hits: %s | Stale fallbacks: %s",
         budget.used, MAX_API_REQUESTS, budget.cache_hits, budget.stale_fallbacks
     )
+if __name__ == "__main__":
+    main()
