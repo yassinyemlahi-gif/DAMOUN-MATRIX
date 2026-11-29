@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 DAMOUN MATRIX RADAR — API-Football Exclusive Edition
-- Scans not-started fixtures on the current UTC date.
+- Scans not-started fixtures on the current UTC date strictly AFTER current UTC time.
+- Sorts remaining fixtures chronologically by kickoff time.
 - Maximum 30 fixtures analysed.
 - Hard limit: 50 new API-Football requests per run.
 - Exclusive reliance on API-Football predictions (no external sites, no Playwright).
@@ -42,7 +43,7 @@ api_session = requests.Session()
 api_session.headers.update({
     "x-apisports-key": API_KEY,
     "Accept": "application/json",
-    "User-Agent": "DAMOUN-MATRIX/3.0",
+    "User-Agent": "DAMOUN-MATRIX/3.1",
 })
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -102,8 +103,7 @@ class ApiBudget:
 
     def get(self, endpoint: str, params: Dict[str, Any], cache_ttl: int = 0) -> Optional[Dict[str, Any]]:
         cache_key = endpoint + "?" + json.dumps(params, sort_keys=True, ensure_ascii=False)
-        
-        # 1. Check fresh cache first to save API credits
+
         if cache_ttl:
             cached = cache_get(cache_key, cache_ttl, allow_stale=False)
             if cached is not None:
@@ -111,7 +111,6 @@ class ApiBudget:
                 logging.info("API cache HIT (fresh): %s", endpoint)
                 return cached
 
-        # 2. If run budget is exhausted or API daily quota is reached, fallback to last saved cache
         if self.remaining <= 0 or self.quota_exhausted:
             stale = cache_get(cache_key, cache_ttl, allow_stale=True)
             if stale is not None:
@@ -120,7 +119,6 @@ class ApiBudget:
                 return stale
             return None
 
-        # 3. Perform new API request
         self.used += 1
         try:
             response = api_session.get(
@@ -134,7 +132,6 @@ class ApiBudget:
                 err_str = str(errors).lower()
                 if "requests" in err_str or "limit" in err_str or "quota" in err_str:
                     self.quota_exhausted = True
-                # Fallback to last cached data on API error
                 stale = cache_get(cache_key, cache_ttl, allow_stale=True)
                 if stale is not None:
                     self.stale_fallbacks += 1
@@ -216,35 +213,36 @@ def get_prediction(budget: ApiBudget, fixture_id: int) -> Optional[Dict[str, Any
     return rows[0] if rows else None
 
 
-def is_upcoming_today(fixture: Dict[str, Any]) -> bool:
-    status = path(fixture, "fixture", "status", "short")
+def parse_kickoff_utc(fixture: Dict[str, Any]) -> Optional[datetime]:
     date_s = path(fixture, "fixture", "date")
-    if status != "NS" or not date_s:
-        return False
+    if not date_s:
+        return None
     try:
-        dt = datetime.fromisoformat(date_s.replace("Z", "+00:00"))
-        return dt.astimezone(timezone.utc).date().isoformat() == UTC_TODAY
+        return datetime.fromisoformat(date_s.replace("Z", "+00:00")).astimezone(timezone.utc)
     except (ValueError, AttributeError):
+        return None
+
+
+def is_upcoming_today(fixture: Dict[str, Any], now_utc: datetime) -> bool:
+    status = path(fixture, "fixture", "status", "short")
+    if status != "NS":
         return False
+    dt = parse_kickoff_utc(fixture)
+    if dt is None:
+        return False
+    today_str = now_utc.date().isoformat()
+    # Strictly exclude matches whose kickoff time has already arrived or passed
+    return dt.date().isoformat() == today_str and dt > now_utc
 
 
 def kickoff(fixture: Dict[str, Any]) -> str:
-    raw = path(fixture, "fixture", "date")
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(
-            timezone.utc
-        ).strftime("%H:%M GMT")
-    except (ValueError, AttributeError):
+    dt = parse_kickoff_utc(fixture)
+    if dt is None:
         return "N/A"
+    return dt.strftime("%H:%M GMT")
 
 
 def evaluate_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Evaluates strictly based on API-Football's own prediction fields:
-    1. Over 2.5 Goals: checks 'under_over' for +2.5 or Over 2.5.
-    2. Match Winner: checks 'winner' (Home or Away), strictly excluding Draw / Double Chance.
-    Displays raw strength/advice provided by API without fabricating percentages.
-    """
     home_name = path(fixture, "teams", "home", "name") or "Home"
     away_name = path(fixture, "teams", "away", "name") or "Away"
     home_id = path(fixture, "teams", "home", "id")
@@ -266,12 +264,10 @@ def evaluate_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any
     draw_strength = str(pct.get("draw") or "").strip()
     away_strength = str(pct.get("away") or "").strip()
 
-    # 1. Market: Over 2.5 Goals
     over_pass = bool(re.search(r"(?:^|\s|\+)(?:over\s*)?2[.,]5(?:\s|$)", under_over, re.I)) and (
         "under" not in under_over.lower() and "-" not in under_over
     )
 
-    # 2. Market: Match Winner (Home or Away only, exclude Draw)
     is_draw_prediction = (
         win_or_draw is True
         or "draw" in advice.lower()
@@ -355,12 +351,12 @@ def main() -> None:
 
     tg_send(
         "🛰️ <b>DAMOUN MATRIX RADAR</b>\n"
-        f"📅 التاريخ: {UTC_TODAY} UTC\n"
+        f"📅 التاريخ: {started.date().isoformat()} UTC | الساعة: {started.strftime('%H:%M')} UTC\n"
         "⚙️ المصدر: API-Football حصرياً\n"
         f"🎯 الحد الأقصى للتحليل: {MAX_ANALYSES} مباراة\n"
         f"🔢 سقف الطلبات الجديدة: {MAX_API_REQUESTS} طلباً\n"
         "📌 الأسواق: Over 2.5 Goals و فوز أحد الفريقين (بدون تعادل).\n"
-        "♻️ نظام إعادة استعمال البيانات المحفوظة (Cache) مفعّل تلقائياً."
+        "⏱️ فلترة صارمة: المباريات القادمة بعد الساعة الحالية فقط."
     )
 
     fixtures = get_fixtures(budget)
@@ -368,8 +364,9 @@ def main() -> None:
         tg_send("⛔ تعذر جلب المباريات من API-Football ولا توجد بيانات محفوظة صالحة.")
         sys.exit(1)
 
-    candidates = [f for f in fixtures if is_upcoming_today(f)]
-    candidates.sort(key=lambda f: path(f, "fixture", "date") or "")
+    now_utc = datetime.now(timezone.utc)
+    candidates = [f for f in fixtures if is_upcoming_today(f, now_utc)]
+    candidates.sort(key=lambda f: parse_kickoff_utc(f) or datetime.max.replace(tzinfo=timezone.utc))
 
     results: List[str] = []
     analysed = 0
@@ -387,7 +384,6 @@ def main() -> None:
         if pred is None:
             no_prediction += 1
             if budget.remaining <= 0 or budget.quota_exhausted:
-                # Stop iterating uncached fixtures if budget is empty
                 continue
             time.sleep(API_DELAY)
             continue
@@ -407,10 +403,10 @@ def main() -> None:
 
     summary = [
         "🛰️ <b>DAMOUN MATRIX — التقرير النهائي</b>",
-        f"📅 {UTC_TODAY} UTC",
+        f"📅 {started.date().isoformat()} UTC (بعد {started.strftime('%H:%M')} UTC)",
         "━━━━━━━━━━━━━━━━━━━━",
         f"📡 مباريات اليوم في الجدول: {len(fixtures)}",
-        f"🔎 المباريات القادمة (لم تبدأ): {len(candidates)}",
+        f"🔎 المباريات القادمة بعد الآن: {len(candidates)}",
         f"📊 مباريات تم تحليلها: {analysed}/{MAX_ANALYSES}",
         f"⚠️ مباريات بلا بيانات كافية من API: {no_prediction}",
         f"⚽ اختيارات Over 2.5 Goals: {over_count}",
@@ -420,14 +416,14 @@ def main() -> None:
         f"🗄️ بيانات احتياطية عند نفاد الرصيد (Fallback): {budget.stale_fallbacks}",
         f"⏱️ مدة التنفيذ: {elapsed:.1f} ثانية",
         "━━━━━━━━━━━━━━━━━━━━",
-        "📌 التوقعات مبنية حصرياً على API-Football دون أي اختلاق لنسب مئوية.",
+        "📌 التوقعات مبنية حصرياً على API-Football للمباريات غير المنطلقة بعد.",
     ]
 
     if budget.quota_exhausted or budget.remaining == 0:
         summary.append("⚠️ تنبيه: تم بلوغ حد الطلبات، واستُخدمت آخر البيانات المحفوظة المتاحة.")
 
     if not results:
-        summary.append("📭 لم تتوفر توقعات تطابق شروط السوقين في هذه الجولة.")
+        summary.append("📭 لم تتوفر توقعات تطابق شروط السوقين في المباريات القادمة.")
 
     tg_send("\n".join(summary))
 
@@ -440,5 +436,7 @@ def main() -> None:
         "Finished. New API calls: %s/%s | Cache hits: %s | Stale fallbacks: %s",
         budget.used, MAX_API_REQUESTS, budget.cache_hits, budget.stale_fallbacks
     )
+
+
 if __name__ == "__main__":
     main()
