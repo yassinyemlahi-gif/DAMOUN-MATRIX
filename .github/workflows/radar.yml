@@ -5,6 +5,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
   group: damoun-matrix-manual
@@ -14,25 +15,41 @@ jobs:
   scan:
     name: DAMOUN MATRIX manual scan
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Reuse previously stored API-Football responses between workflow runs.
+      # A unique key lets each successful run save an updated cache; the prefix
+      # restores the most recent compatible cache on the next run.
+      - name: Restore MATRIX API cache
+        uses: actions/cache@v4
+        with:
+          path: .matrix_cache
+          key: damoun-matrix-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            damoun-matrix-
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests beautifulsoup4
+          python -m pip install requests beautifulsoup4 playwright
+
+      - name: Install Playwright Chromium
+        run: |
+          python -m playwright install --with-deps chromium
 
       - name: Run DAMOUN MATRIX
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+          MATRIX_CACHE_DIR: .matrix_cache
         run: python bot.py
