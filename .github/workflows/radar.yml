@@ -1,4 +1,3 @@
-
 name: DAMOUN-MATRIX
 
 on:
@@ -15,7 +14,7 @@ jobs:
   scan:
     name: DAMOUN MATRIX manual scan
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -29,7 +28,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install requests
+          python -m pip install requests beautifulsoup4
 
       - name: Run DAMOUN MATRIX
         env:
