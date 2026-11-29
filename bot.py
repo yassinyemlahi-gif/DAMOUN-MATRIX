@@ -1,17 +1,15 @@
 # -*- coding: utf-8 -*-
 """
-DAMOUN MATRIX RADAR — API-Football Exclusive Edition
+DAMOUN MATRIX RADAR — API-Football Raw Predictions Edition
 - Scans not-started fixtures on the current UTC date strictly AFTER current UTC time.
 - Sorts remaining fixtures chronologically by kickoff time.
 - Maximum 30 fixtures analysed.
 - Hard limit: 50 new API-Football requests per run.
-- Exclusive reliance on API-Football predictions (no external sites, no Playwright).
-- Publishes only two markets: Over 2.5 Goals & Match Winner (Home/Away, no Draw).
+- Displays raw predictions returned by API-Football without extra filtering conditions.
 - Automatically falls back to last cached data if API quota/budget is exhausted.
 """
 
 import os
-import re
 import sys
 import time
 import html
@@ -43,7 +41,7 @@ api_session = requests.Session()
 api_session.headers.update({
     "x-apisports-key": API_KEY,
     "Accept": "application/json",
-    "User-Agent": "DAMOUN-MATRIX/3.1",
+    "User-Agent": "DAMOUN-MATRIX/3.2",
 })
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
@@ -231,7 +229,6 @@ def is_upcoming_today(fixture: Dict[str, Any], now_utc: datetime) -> bool:
     if dt is None:
         return False
     today_str = now_utc.date().isoformat()
-    # Strictly exclude matches whose kickoff time has already arrived or passed
     return dt.date().isoformat() == today_str and dt > now_utc
 
 
@@ -242,11 +239,9 @@ def kickoff(fixture: Dict[str, Any]) -> str:
     return dt.strftime("%H:%M GMT")
 
 
-def evaluate_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any]) -> Dict[str, Any]:
+def extract_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any]) -> Dict[str, Any]:
     home_name = path(fixture, "teams", "home", "name") or "Home"
     away_name = path(fixture, "teams", "away", "name") or "Away"
-    home_id = path(fixture, "teams", "home", "id")
-    away_id = path(fixture, "teams", "away", "id")
 
     pred = pred_wrapper.get("predictions") if isinstance(pred_wrapper.get("predictions"), dict) else pred_wrapper
     if not isinstance(pred, dict):
@@ -255,7 +250,6 @@ def evaluate_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any
     advice = str(pred.get("advice") or "").strip()
     under_over = str(pred.get("under_over") or "").strip()
     win_or_draw = pred.get("win_or_draw")
-    winner_id = path(pred, "winner", "id")
     winner_name = str(path(pred, "winner", "name") or "").strip()
     winner_comment = str(path(pred, "winner", "comment") or "").strip()
 
@@ -264,43 +258,19 @@ def evaluate_api_prediction(fixture: Dict[str, Any], pred_wrapper: Dict[str, Any
     draw_strength = str(pct.get("draw") or "").strip()
     away_strength = str(pct.get("away") or "").strip()
 
-    over_pass = bool(re.search(r"(?:^|\s|\+)(?:over\s*)?2[.,]5(?:\s|$)", under_over, re.I)) and (
-        "under" not in under_over.lower() and "-" not in under_over
-    )
-
-    is_draw_prediction = (
-        win_or_draw is True
-        or "draw" in advice.lower()
-        or "or" in advice.lower()
-        or "double chance" in advice.lower()
-        or "draw" in winner_comment.lower()
-    )
-
-    win_side = None
-    win_strength = None
-    if not is_draw_prediction:
-        if winner_id == home_id:
-            win_side = "HOME"
-            win_strength = home_strength
-        elif winner_id == away_id:
-            win_side = "AWAY"
-            win_strength = away_strength
-
-    win_pass = win_side in ("HOME", "AWAY")
+    has_any_data = any([advice, under_over, winner_name, winner_comment, home_strength, draw_strength, away_strength, win_or_draw is not None])
 
     return {
-        "valid": over_pass or win_pass,
+        "valid": has_any_data,
         "home": home_name,
         "away": away_name,
-        "over_pass": over_pass,
-        "under_over": under_over,
-        "win_pass": win_pass,
-        "win_side": win_side,
-        "winner_name": winner_name,
-        "win_strength": win_strength,
-        "winner_comment": winner_comment,
         "advice": advice,
-        "raw_percent": f"1: {home_strength} | X: {draw_strength} | 2: {away_strength}" if any([home_strength, draw_strength, away_strength]) else ""
+        "under_over": under_over,
+        "winner_name": winner_name,
+        "winner_comment": winner_comment,
+        "win_or_draw": win_or_draw,
+        "raw_percent": f"1: {home_strength or '-'} | X: {draw_strength or '-'} | 2: {away_strength or '-'}"
+        if any([home_strength, draw_strength, away_strength]) else "",
     }
 
 
@@ -321,17 +291,13 @@ def format_message(fixture: Dict[str, Any], res: Dict[str, Any]) -> Optional[str
         "━━━━━━━━━━━━━━━━━━━━",
     ]
 
-    if res["over_pass"]:
-        lines.append(f"⚽ <b>Over 2.5 Goals</b> (توقع API: {clean(res['under_over'])})")
-
-    if res["win_pass"]:
-        side_label = f"فوز المضيف ({home})" if res["win_side"] == "HOME" else f"فوز الضيف ({away})"
-        strength_info = f" | قوة التوقع (API): {clean(res['win_strength'])}" if res["win_strength"] else ""
-        comment_info = f" ({clean(res['winner_comment'])})" if res["winner_comment"] else ""
-        lines.append(f"🏆 <b>{side_label}</b>{strength_info}{comment_info}")
-
     if res["advice"]:
-        lines.append(f"📌 نصيحة API-Football: {clean(res['advice'])}")
+        lines.append(f"📌 نصيحة API-Football: <b>{clean(res['advice'])}</b>")
+    if res["winner_name"]:
+        comment = f" ({clean(res['winner_comment'])})" if res["winner_comment"] else ""
+        lines.append(f"🏆 الفائز المتوقع (API): {clean(res['winner_name'])}{comment}")
+    if res["under_over"]:
+        lines.append(f"⚽ Goals / Under-Over (API): {clean(res['under_over'])}")
     if res["raw_percent"]:
         lines.append(f"📊 مؤشر التوزيع (API): {clean(res['raw_percent'])}")
 
@@ -352,10 +318,9 @@ def main() -> None:
     tg_send(
         "🛰️ <b>DAMOUN MATRIX RADAR</b>\n"
         f"📅 التاريخ: {started.date().isoformat()} UTC | الساعة: {started.strftime('%H:%M')} UTC\n"
-        "⚙️ المصدر: API-Football حصرياً\n"
+        "⚙️ المصدر: API-Football حصرياً (التوقعات الخام بدون شروط تصفية)\n"
         f"🎯 الحد الأقصى للتحليل: {MAX_ANALYSES} مباراة\n"
         f"🔢 سقف الطلبات الجديدة: {MAX_API_REQUESTS} طلباً\n"
-        "📌 الأسواق: Over 2.5 Goals و فوز أحد الفريقين (بدون تعادل).\n"
         "⏱️ فلترة صارمة: المباريات القادمة بعد الساعة الحالية فقط."
     )
 
@@ -389,8 +354,8 @@ def main() -> None:
             continue
 
         analysed += 1
-        evaluation = evaluate_api_prediction(fixture, pred)
-        msg = format_message(fixture, evaluation)
+        extracted = extract_api_prediction(fixture, pred)
+        msg = format_message(fixture, extracted)
         if msg:
             results.append(msg)
 
@@ -398,8 +363,6 @@ def main() -> None:
             time.sleep(API_DELAY)
 
     elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-    over_count = sum("Over 2.5 Goals" in r for r in results)
-    win_count = sum(("فوز المضيف" in r or "فوز الضيف" in r) for r in results)
 
     summary = [
         "🛰️ <b>DAMOUN MATRIX — التقرير النهائي</b>",
@@ -408,22 +371,21 @@ def main() -> None:
         f"📡 مباريات اليوم في الجدول: {len(fixtures)}",
         f"🔎 المباريات القادمة بعد الآن: {len(candidates)}",
         f"📊 مباريات تم تحليلها: {analysed}/{MAX_ANALYSES}",
-        f"⚠️ مباريات بلا بيانات كافية من API: {no_prediction}",
-        f"⚽ اختيارات Over 2.5 Goals: {over_count}",
-        f"🏆 اختيارات فوز فريق: {win_count}",
+        f"⚠️ مباريات بلا بيانات توقع من API: {no_prediction}",
+        f"📋 بطاقات التوقعات المرسلة: {len(results)}",
         f"🔢 طلبات API الجديدة المستهلكة: {budget.used}/{MAX_API_REQUESTS}",
         f"♻️ بيانات حديثة أُعيد استعمالها (Cache): {budget.cache_hits}",
         f"🗄️ بيانات احتياطية عند نفاد الرصيد (Fallback): {budget.stale_fallbacks}",
         f"⏱️ مدة التنفيذ: {elapsed:.1f} ثانية",
         "━━━━━━━━━━━━━━━━━━━━",
-        "📌 التوقعات مبنية حصرياً على API-Football للمباريات غير المنطلقة بعد.",
+        "📌 عرض مباشر لتوقعات API-Football للمباريات غير المنطلقة بعد دون شروط إقصاء.",
     ]
 
     if budget.quota_exhausted or budget.remaining == 0:
         summary.append("⚠️ تنبيه: تم بلوغ حد الطلبات، واستُخدمت آخر البيانات المحفوظة المتاحة.")
 
     if not results:
-        summary.append("📭 لم تتوفر توقعات تطابق شروط السوقين في المباريات القادمة.")
+        summary.append("📭 لم تتوفر بيانات توقعات من API-Football في المباريات التي تم فحصها.")
 
     tg_send("\n".join(summary))
 
