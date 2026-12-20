@@ -3,17 +3,20 @@ import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
 API_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
 TG_TOKEN = os.getenv("TG_TOKEN", "").strip()
 TG_CHAT = os.getenv("TG_CHAT", "").strip()
+FORCE_REFRESH = os.getenv("FORCE_REFRESH", "false").strip().lower() in {"1", "true", "yes"}
 CACHE_DIR = Path(os.getenv("MATRIX_CACHE_DIR", ".matrix_cache"))
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 BASE_URL = "https://v3.football.api-sports.io"
 HEADERS = {"x-apisports-key": API_KEY}
+MA_TZ = ZoneInfo("Africa/Casablanca")
 
 # معرفات الدوريات (الدرجة الأولى والثانية) في API-Football
 TARGET_LEAGUES = {
@@ -47,31 +50,46 @@ def load_cache(name: str):
     path = CACHE_DIR / f"{name}.json"
     if path.exists():
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list) and len(data) > 0:
+                return data
         except Exception:
             return None
     return None
 
 
 def save_cache(name: str, data):
+    if not isinstance(data, list) or len(data) == 0:
+        return
     path = CACHE_DIR / f"{name}.json"
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 
 
 def api_get(endpoint: str, params: dict, cache_key: str | None = None):
-    if cache_key:
+    if cache_key and not FORCE_REFRESH:
         cached = load_cache(cache_key)
         if cached is not None:
-            return cached
+            print(f"CACHE HIT: {cache_key} ({len(cached)} items)")
+            return cached, None
 
     url = f"{BASE_URL}/{endpoint}"
     resp = requests.get(url, headers=HEADERS, params=params, timeout=25)
     resp.raise_for_status()
     payload = resp.json()
+
+    errors = payload.get("errors") or {}
+    results = payload.get("results", 0)
+    print(f"API {endpoint} params={params} -> results={results}, errors={errors}")
+
     data = payload.get("response", [])
-    if cache_key and data:
+    if isinstance(errors, dict) and errors:
+        return [], str(errors)
+    if isinstance(errors, list) and errors:
+        return [], str(errors)
+
+    if cache_key and isinstance(data, list) and len(data) > 0:
         save_cache(cache_key, data)
-    return data
+    return data if isinstance(data, list) else [], None
 
 
 def send_telegram(text: str):
@@ -98,21 +116,19 @@ def send_telegram(text: str):
 
 
 def get_season_for_date(dt: datetime) -> int:
-    # موسم 2026-2027 يُرمز له بـ 2026 في API-Football
     return dt.year if dt.month >= 7 else dt.year - 1
-
-
-def fetch_today_fixtures(date_str: str):
-    return api_get("fixtures", {"date": date_str}, cache_key=f"fixtures_{date_str}")
 
 
 def fetch_top_fouled_player_for_team(team_id: int, league_id: int, season: int):
     cache_key = f"players_t{team_id}_l{league_id}_s{season}"
-    players = api_get(
+    players, err = api_get(
         "players",
         {"team": team_id, "league": league_id, "season": season, "page": 1},
         cache_key=cache_key,
     )
+    if err:
+        return None
+
     best = None
     for item in players:
         p = item.get("player", {})
@@ -126,7 +142,6 @@ def fetch_top_fouled_player_for_team(team_id: int, league_id: int, season: int):
         fouls = st.get("fouls", {}) or {}
         fouls_drawn = fouls.get("drawn") or 0
 
-        # شرط المشاركة شبه الأساسية ودقائق لعب جيدة
         if minutes < 450 or fouls_drawn <= 0:
             continue
 
@@ -153,26 +168,39 @@ def main():
         sys.exit(1)
 
     now_utc = datetime.now(timezone.utc)
-    date_str = now_utc.strftime("%Y-%m-%d")
-    season = get_season_for_date(now_utc)
-    print(f"Scanning date={date_str}, season={season}")
+    now_ma = now_utc.astimezone(MA_TZ)
+    date_str = now_ma.strftime("%Y-%m-%d")
+    season = get_season_for_date(now_ma)
+    print(f"Scanning date_ma={date_str}, date_utc={now_utc.strftime('%Y-%m-%d')}, season={season}, force_refresh={FORCE_REFRESH}")
 
-    fixtures = fetch_today_fixtures(date_str)
+    fixtures, api_err = api_get("fixtures", {"date": date_str}, cache_key=f"fixtures_{date_str}")
+    if api_err:
+        send_telegram(
+            f"🚨 DAMOUN MATRIX ({date_str})\n"
+            f"خطأ من API-Football أثناء جلب المباريات:\n{api_err}"
+        )
+        sys.exit(1)
+
     print(f"Total global fixtures fetched: {len(fixtures)}")
-
     target_fixtures = [
         fx for fx in fixtures if fx.get("league", {}).get("id") in TARGET_LEAGUES
     ]
     print(f"Target league fixtures today: {len(target_fixtures)}")
 
     if not target_fixtures:
+        sample_leagues = sorted(
+            {
+                f"{fx.get('league', {}).get('id')}:{fx.get('league', {}).get('name')}"
+                for fx in fixtures[:40]
+            }
+        )
         send_telegram(
             f"📊 DAMOUN MATRIX ({date_str})\n"
-            f"تم فحص {len(fixtures)} مباراة اليوم، ولم توجد مباريات ضمن الدوريات الـ 12 المحددة."
+            f"تم فحص {len(fixtures)} مباراة اليوم، ولم توجد مباريات ضمن الدوريات الـ 12 المحددة.\n"
+            f"عينة من الدوريات الراجعة: {', '.join(sample_leagues[:6]) if sample_leagues else 'لا يوجد'}"
         )
         return
 
-    # لحماية حصة API-Football (100 طلب/يوم)، نحد الفحص لأول 12 مباراة مستهدفة
     max_matches_to_scan = int(os.getenv("MAX_MATCHES_SCAN", "12"))
     team_results = []
     seen_teams = set()
@@ -180,7 +208,13 @@ def main():
     for fx in target_fixtures[:max_matches_to_scan]:
         league_id = fx["league"]["id"]
         league_label = TARGET_LEAGUES.get(league_id, fx["league"]["name"])
-        kickoff = fx["fixture"]["date"][11:16] + " UTC"
+        kickoff_utc = fx["fixture"]["date"][11:16]
+        try:
+            dt_fx = datetime.fromisoformat(fx["fixture"]["date"].replace("Z", "+00:00")).astimezone(MA_TZ)
+            kickoff_label = f"{dt_fx.strftime('%H:%M')} GMT+1"
+        except Exception:
+            kickoff_label = f"{kickoff_utc} UTC"
+
         home = fx["teams"]["home"]
         away = fx["teams"]["away"]
         match_label = f"{home['name']} vs {away['name']}"
@@ -203,13 +237,12 @@ def main():
                             "fouls_drawn": best["fouls_drawn"],
                             "fp90": best["fp90"],
                             "match": match_label,
-                            "kickoff": kickoff,
+                            "kickoff": kickoff_label,
                         }
                     )
             except Exception as e:
                 print(f"Error fetching team {tid}: {e}", file=sys.stderr)
 
-    # ترتيب تنازلي وأخذ أفضل 10 (لاعب واحد فقط من كل فريق)
     team_results.sort(key=lambda x: (x["fp90"], x["fouls_drawn"], x["minutes"]), reverse=True)
     top_10 = team_results[:10]
 
